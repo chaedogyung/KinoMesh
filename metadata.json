@@ -1,0 +1,6 @@
+{
+  "name": "KinoMesh",
+  "description": "드리미나·힉스필드 스타일의 멀티 무료/유료 AI 플러그인 토큰 스마트 라우팅 동영상 제작 스튜디오",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
