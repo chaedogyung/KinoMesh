@@ -20,9 +20,11 @@ import {
   INITIAL_RUN_LOGS,
   TEST_WORKLOAD_PRESETS,
 } from "./data/defaultPlugins";
-import { getFaceMaskPreset } from "./data/faceMaskPresets";
-import { renderCompositeVideoWithAiMatting } from "./lib/aiMattingCompositor";
-import { renderFaceMaskTrackedVideo } from "./lib/faceMaskTracker";
+import { renderFaceSwappedVideo } from "./lib/faceSwapRenderer";
+import {
+  applyPromptGradeToVideo,
+  isPromptRecipeNonNeutral,
+} from "./lib/promptVideoGrader";
 import {
   getIndependentAlternativePlugins,
   getPluginConnectionInfo,
@@ -46,26 +48,22 @@ import {
 import {
   VideoApiError,
   fetchServerHealth,
+  generateDeepFaceSwapVideo,
   generateExternalApiVideo,
   generateExternalCompositeVideo,
   generateFreeHfCompositeV2V,
   generateFreeHfVideo,
   generateGeminiRealVideo,
+  interpretFaceSwapPrompt,
 } from "./lib/videoApi";
 import { fileToBase64 } from "./lib/videoFileUtils";
 import {
-  DEFAULT_BACKGROUND_SETTINGS,
-  DEFAULT_FACE_MASK_SETTINGS,
-  DEFAULT_OVERLAY_SETTINGS,
-  DEFAULT_STYLE_FUSION_SETTINGS,
+  DEFAULT_FACE_SWAP_SETTINGS,
   getCompositeModeLabel,
-  type BackgroundReplaceSettings,
   type CompositeMode,
   type CompositeProgress,
   type CompositeVideoClip,
-  type FaceMaskSettings,
-  type ImageOverlaySettings,
-  type StyleFusionSettings,
+  type FaceSwapSettings,
   type UploadedSourceVideo,
 } from "./types/composite";
 import type { AiPlugin, PluginRunLog, TokenGuardResult } from "./types/plugin";
@@ -148,24 +146,13 @@ export default function App() {
 
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  // Lifted AI Video Compositing Workspace State (preserved across menu navigation)
-  const [compositeMode, setCompositeMode] =
-    useState<CompositeMode>("background-replace");
+  // Lifted AI Video Face-Swap Workspace State (preserved across menu navigation)
   const [compositeSourceVideo, setCompositeSourceVideo] =
     useState<UploadedSourceVideo | null>(null);
   const [compositeImage, setCompositeImage] =
     useState<UploadedSourceImage | null>(null);
-  const [bgSettings, setBgSettings] = useState<BackgroundReplaceSettings>(
-    DEFAULT_BACKGROUND_SETTINGS
-  );
-  const [overlaySettings, setOverlaySettings] = useState<ImageOverlaySettings>(
-    DEFAULT_OVERLAY_SETTINGS
-  );
-  const [faceMaskSettings, setFaceMaskSettings] = useState<FaceMaskSettings>(
-    DEFAULT_FACE_MASK_SETTINGS
-  );
-  const [styleSettings, setStyleSettings] = useState<StyleFusionSettings>(
-    DEFAULT_STYLE_FUSION_SETTINGS
+  const [faceSwapSettings, setFaceSwapSettings] = useState<FaceSwapSettings>(
+    DEFAULT_FACE_SWAP_SETTINGS
   );
   const [isCompositing, setIsCompositing] = useState(false);
   const [compositeProgress, setCompositeProgress] =
@@ -282,15 +269,6 @@ export default function App() {
     [plugins, activePluginId]
   );
 
-  const handleChangeCompositeMode = useCallback(
-    (nextMode: CompositeMode) => {
-      setCompositeMode(nextMode);
-      setCompositeError(null);
-      ensureUsableCompositePluginSelected(nextMode, true);
-    },
-    [ensureUsableCompositePluginSelected]
-  );
-
   const handleSelectMenu = useCallback(
     (menu: AppMenuId) => {
       if (menu === "video-image-to-video") {
@@ -303,11 +281,11 @@ export default function App() {
           setVideoError(null);
         }
       } else if (menu === "video-composite") {
-        ensureUsableCompositePluginSelected(compositeMode, true);
+        ensureUsableCompositePluginSelected("face-swap", true);
       }
       setActiveMenu(menu);
     },
-    [plugins, activePluginId, ensureUsableCompositePluginSelected, compositeMode]
+    [plugins, activePluginId, ensureUsableCompositePluginSelected]
   );
 
   const handleSelectVideoEngine = useCallback(
@@ -477,6 +455,7 @@ export default function App() {
             aspectRatio: request.aspectRatio,
             durationSec: request.durationSec,
             resolution: request.resolution,
+            apiKey: request.geminiApiKey,
             signal: controller.signal,
             onProgress: (prog) => setVideoProgress(prog),
           });
@@ -663,9 +642,103 @@ export default function App() {
         let optimizedPrompt: string | undefined;
         let engineDetailLabel = conn.labelKo;
 
+        let effectiveRecipe = request.promptRecipe;
+        if (
+          request.faceSwapSettings.prompt.trim() &&
+          !isPromptRecipeNonNeutral(effectiveRecipe)
+        ) {
+          setCompositeProgress({
+            stageLabel: "프롬프트 스타일(조명 · 색감)을 AI로 분석 중...",
+            percent: 5,
+          });
+          const interpreted = await interpretFaceSwapPrompt(
+            request.faceSwapSettings.prompt.trim(),
+            controller.signal
+          );
+          effectiveRecipe = interpreted.recipe;
+        }
+
+        const sceneEditPrompt = request.faceSwapSettings.sceneEditPrompt.trim();
+        let activeVideoBase64: string | null = null;
+        let activeVideoMimeType = request.sourceVideo.mimeType;
+        let activeVideoFileName = request.sourceVideo.fileName;
+        let activeVideoPreviewUrl = request.sourceVideo.previewUrl;
+        let v2vStageLabelPrefix = "";
+
+        if (sceneEditPrompt && conn.kind !== "external-api") {
+          if (request.sourceVideo.sizeBytes > 35 * 1024 * 1024) {
+            throw new Error(
+              "옷·배경 변경(AI V2V)은 35MB 이하 영상 클립을 권장합니다. 더 짧은 클립을 업로드하거나 3-B 프롬프트를 비워 얼굴 합성만 실행해 주세요."
+            );
+          }
+          setCompositeProgress({
+            stageLabel:
+              "1단계(AI V2V): 옷 · 배경 · 장면 변경 프롬프트에 맞춰 영상 재합성 중...",
+            percent: 8,
+          });
+          const rawVideoBase64 = await fileToBase64(request.sourceVideo.file);
+          const v2vAspect: VideoAspectRatio =
+            request.sourceVideo.height > request.sourceVideo.width
+              ? "9:16"
+              : "16:9";
+          const v2vDuration =
+            request.sourceVideo.durationSec <= 3
+              ? 2
+              : request.sourceVideo.durationSec <= 5
+                ? 4
+                : 6;
+          const v2vRes = await generateFreeHfCompositeV2V({
+            sourceVideoBase64: rawVideoBase64,
+            sourceVideoMimeType: request.sourceVideo.mimeType,
+            sourceKeyframe: {
+              mimeType: request.sourceVideo.keyframeMimeType,
+              base64Data: request.sourceVideo.keyframeBase64,
+              fileName: request.sourceVideo.fileName,
+            },
+            referenceImage: {
+              mimeType: request.compositeImage.aiMimeType,
+              base64Data: request.compositeImage.aiBase64Data,
+              fileName: request.compositeImage.fileName,
+            },
+            prompt: sceneEditPrompt,
+            aspectRatio: v2vAspect,
+            durationSec: v2vDuration,
+            fusionStrength: 0.65,
+            signal: controller.signal,
+            onProgress: (p) =>
+              setCompositeProgress({
+                stageLabel: `[1단계 옷·배경 V2V] ${p.stageLabel}`,
+                percent: Math.min(55, Math.round((p.percent ?? 20) * 0.55)),
+              }),
+          });
+
+          setCompositeProgress({
+            stageLabel:
+              "2단계 준비: 옷·배경이 변경된 영상을 불러와 RTX 얼굴 재고정 준비 중...",
+            percent: 58,
+          });
+          const fetchedV2v = await fetch(v2vRes.videoUrl, {
+            signal: controller.signal,
+          });
+          if (!fetchedV2v.ok) {
+            throw new Error("1단계 AI V2V 결과 영상을 불러오지 못했습니다.");
+          }
+          const v2vBlob = await fetchedV2v.blob();
+          const v2vFile = new File([v2vBlob], "v2v_scene_edited.mp4", {
+            type: v2vRes.mimeType || "video/mp4",
+          });
+          activeVideoBase64 = await fileToBase64(v2vFile);
+          activeVideoMimeType = v2vFile.type;
+          activeVideoFileName = v2vFile.name;
+          activeVideoPreviewUrl = URL.createObjectURL(v2vBlob);
+          durationSec = v2vDuration;
+          optimizedPrompt = v2vRes.optimizedPrompt;
+          v2vStageLabelPrefix = "AI V2V 옷·배경 재합성 + ";
+        }
+
         if (conn.kind === "external-api") {
           setCompositeProgress({
-            stageLabel: "원본 영상 인코딩 및 외부 AI 합성 API 전송 준비 중...",
+            stageLabel: "원본 영상 인코딩 및 외부 AI 얼굴 합성 API 전송 준비 중...",
             percent: 12,
           });
           const videoBase64 = await fileToBase64(request.sourceVideo.file);
@@ -680,25 +753,16 @@ export default function App() {
               base64Data: request.sourceVideo.keyframeBase64,
               fileName: request.sourceVideo.fileName,
             },
-            referenceImage: request.compositeImage
-              ? {
-                  mimeType: request.compositeImage.aiMimeType,
-                  base64Data: request.compositeImage.aiBase64Data,
-                  fileName: request.compositeImage.fileName,
-                }
-              : null,
-            prompt:
-              request.mode === "ai-style-fusion"
-                ? request.styleSettings.prompt.trim()
-                : modeLabel,
-            blendSettings:
-              request.mode === "background-replace"
-                ? ({ ...request.bgSettings } as Record<string, unknown>)
-                : request.mode === "image-overlay"
-                ? ({ ...request.overlaySettings } as Record<string, unknown>)
-                : request.mode === "face-track-mask"
-                ? ({ ...request.faceMaskSettings } as Record<string, unknown>)
-                : ({ ...request.styleSettings } as Record<string, unknown>),
+            referenceImage: {
+              mimeType: request.compositeImage.aiMimeType,
+              base64Data: request.compositeImage.aiBase64Data,
+              fileName: request.compositeImage.fileName,
+            },
+            prompt: modeLabel,
+            blendSettings: { ...request.faceSwapSettings } as Record<
+              string,
+              unknown
+            >,
             signal: controller.signal,
             onProgress: (p) => setCompositeProgress(p),
           });
@@ -707,83 +771,83 @@ export default function App() {
           fileExtension = extResult.fileExtension;
           optimizedPrompt = extResult.optimizedPrompt;
           engineDetailLabel = extResult.engineDetailLabel || conn.labelKo;
-        } else if (request.mode === "face-track-mask") {
-          const trackedResult = await renderFaceMaskTrackedVideo({
-            sourceVideoUrl: request.sourceVideo.previewUrl,
-            settings: request.faceMaskSettings,
-            signal: controller.signal,
-            onProgress: (p) => setCompositeProgress(p),
-          });
-          resultUrl = trackedResult.videoUrl;
-          mimeType = trackedResult.mimeType;
-          fileExtension = trackedResult.fileExtension;
-          width = trackedResult.width;
-          height = trackedResult.height;
-          durationSec = trackedResult.durationSec;
-          engineDetailLabel = trackedResult.engineDetailLabel;
-        } else if (request.mode === "ai-style-fusion") {
-          if (request.sourceVideo.sizeBytes > 35 * 1024 * 1024) {
+        } else if (request.faceSwapSettings.engineMode === "deep-gpu") {
+          if (!activeVideoBase64 && request.sourceVideo.sizeBytes > 55 * 1024 * 1024) {
             throw new Error(
-              "AI 스타일 재합성(무료 GPU V2V)은 35MB 이하 영상 클립을 권장합니다. 더 짧은 클립을 업로드하거나 즉시 처리되는 AI 배경 교체 모드를 사용해 주세요."
+              "딥러닝 GPU 얼굴 합성은 55MB 이하 영상 클립을 권장합니다. 더 짧은 클립을 업로드하거나 로컬 즉시 합성 모드를 사용해 주세요."
             );
           }
           setCompositeProgress({
-            stageLabel: "원본 영상 인코딩 및 무료 AI V2V 서버 전송 준비 중...",
-            percent: 8,
+            stageLabel: sceneEditPrompt
+              ? "2단계(얼굴 재고정): 옷·배경이 바뀐 영상에 첨부 인물 얼굴을 RTX GPU로 합성 중..."
+              : "1단계: 원본 영상과 인물 사진을 인코딩하여 딥러닝 GPU 서버로 전송 준비 중...",
+            percent: sceneEditPrompt ? 62 : 6,
           });
-          const videoBase64 = await fileToBase64(request.sourceVideo.file);
-          const aspectRatio: VideoAspectRatio =
-            request.sourceVideo.height > request.sourceVideo.width
-              ? "9:16"
-              : "16:9";
-          const v2vResult = await generateFreeHfCompositeV2V({
-            sourceVideoBase64: videoBase64,
-            sourceVideoMimeType: request.sourceVideo.mimeType,
-            sourceKeyframe: {
-              mimeType: request.sourceVideo.keyframeMimeType,
-              base64Data: request.sourceVideo.keyframeBase64,
-              fileName: request.sourceVideo.fileName,
-            },
-            referenceImage: request.compositeImage
-              ? {
-                  mimeType: request.compositeImage.aiMimeType,
-                  base64Data: request.compositeImage.aiBase64Data,
-                  fileName: request.compositeImage.fileName,
-                }
-              : null,
-            prompt: request.styleSettings.prompt.trim(),
-            aspectRatio,
-            durationSec: request.styleSettings.durationSec,
-            fusionStrength: request.styleSettings.fusionStrength,
+          const videoBase64 =
+            activeVideoBase64 ?? (await fileToBase64(request.sourceVideo.file));
+          const deepResult = await generateDeepFaceSwapVideo({
+            sourceFaceBase64: request.compositeImage.aiBase64Data,
+            sourceFaceMimeType: request.compositeImage.aiMimeType,
+            sourceFaceFileName: request.compositeImage.fileName,
+            targetVideoBase64: videoBase64,
+            targetVideoMimeType: activeVideoMimeType,
+            targetVideoFileName: activeVideoFileName,
+            enableFaceEnhancer: request.faceSwapSettings.enableFaceEnhancer,
             signal: controller.signal,
-            onProgress: (p) => setCompositeProgress(p),
+            onProgress: (p) =>
+              setCompositeProgress({
+                stageLabel: sceneEditPrompt
+                  ? `[2단계 얼굴 재고정] ${p.stageLabel}`
+                  : p.stageLabel,
+                percent: sceneEditPrompt
+                  ? Math.min(92, 60 + Math.round((p.percent ?? 20) * 0.32))
+                  : p.percent,
+              }),
           });
-          resultUrl = v2vResult.videoUrl;
-          mimeType = v2vResult.mimeType;
-          fileExtension = v2vResult.fileExtension;
-          durationSec = request.styleSettings.durationSec;
-          optimizedPrompt = v2vResult.optimizedPrompt;
-          engineDetailLabel = v2vResult.engineDetailLabel || conn.labelKo;
-        } else {
-          if (!request.compositeImage) {
-            throw new Error("합성에 사용할 이미지를 업로드해 주세요.");
+          resultUrl = deepResult.videoUrl;
+          mimeType = deepResult.mimeType;
+          fileExtension = deepResult.fileExtension;
+          engineDetailLabel = `${v2vStageLabelPrefix}${deepResult.engineDetailLabel}`;
+
+          if (isPromptRecipeNonNeutral(effectiveRecipe)) {
+            setCompositeProgress({
+              stageLabel: `3단계: 조명·색감 스타일(${effectiveRecipe.summaryKo}) 최종 영상에 반영 중...`,
+              percent: 93,
+            });
+            const graded = await applyPromptGradeToVideo({
+              videoUrl: resultUrl,
+              recipe: effectiveRecipe,
+              signal: controller.signal,
+              onProgress: (p) => setCompositeProgress(p),
+            });
+            resultUrl = graded.videoUrl;
+            mimeType = graded.mimeType;
+            fileExtension = graded.fileExtension;
+            optimizedPrompt = [optimizedPrompt, effectiveRecipe.summaryKo]
+              .filter(Boolean)
+              .join(" · ");
           }
-          const matteResult = await renderCompositeVideoWithAiMatting({
-            sourceVideoUrl: request.sourceVideo.previewUrl,
-            compositeImageUrl: request.compositeImage.previewUrl,
-            mode: request.mode,
-            bgSettings: request.bgSettings,
-            overlaySettings: request.overlaySettings,
+        } else {
+          const swapResult = await renderFaceSwappedVideo({
+            sourceVideoUrl: activeVideoPreviewUrl,
+            faceImageUrl: request.compositeImage.previewUrl,
+            settings: request.faceSwapSettings,
+            promptRecipe: effectiveRecipe,
             signal: controller.signal,
             onProgress: (p) => setCompositeProgress(p),
           });
-          resultUrl = matteResult.videoUrl;
-          mimeType = matteResult.mimeType;
-          fileExtension = matteResult.fileExtension;
-          width = matteResult.width;
-          height = matteResult.height;
-          durationSec = matteResult.durationSec;
-          engineDetailLabel = matteResult.engineDetailLabel;
+          resultUrl = swapResult.videoUrl;
+          mimeType = swapResult.mimeType;
+          fileExtension = swapResult.fileExtension;
+          width = swapResult.width;
+          height = swapResult.height;
+          durationSec = swapResult.durationSec;
+          engineDetailLabel = `${v2vStageLabelPrefix}${swapResult.engineDetailLabel}`;
+          if (request.faceSwapSettings.prompt.trim()) {
+            optimizedPrompt = [optimizedPrompt, effectiveRecipe.summaryKo]
+              .filter(Boolean)
+              .join(" · ");
+          }
         }
 
         const spent = commitPluginExecution(
@@ -808,17 +872,17 @@ export default function App() {
           pluginName: target.name,
           engineSourceLabel: engineDetailLabel,
           sourceFileName: request.sourceVideo.fileName,
-          imageFileName:
-            request.mode === "face-track-mask"
-              ? getFaceMaskPreset(request.faceMaskSettings.presetId).nameKo
-              : request.compositeImage?.fileName || "",
+          imageFileName: request.compositeImage.fileName,
           durationSec,
           width,
           height,
           prompt:
-            request.mode === "ai-style-fusion"
-              ? request.styleSettings.prompt.trim()
-              : undefined,
+            [
+              request.faceSwapSettings.sceneEditPrompt.trim(),
+              request.faceSwapSettings.prompt.trim(),
+            ]
+              .filter(Boolean)
+              .join(" / ") || undefined,
           optimizedPrompt,
           tokensSpent: spent,
           createdAt: Date.now(),
@@ -1157,29 +1221,21 @@ export default function App() {
           ) : activeMenu === "video-composite" && activePlugin ? (
             <VideoCompositeWorkspace
               activePlugin={activePlugin}
-              mode={compositeMode}
               sourceVideo={compositeSourceVideo}
               compositeImage={compositeImage}
-              bgSettings={bgSettings}
-              overlaySettings={overlaySettings}
-              faceMaskSettings={faceMaskSettings}
-              styleSettings={styleSettings}
+              faceSwapSettings={faceSwapSettings}
               isCompositing={isCompositing}
               progress={compositeProgress}
               errorMsg={compositeError}
               clips={compositeClips}
               activeClipId={activeCompositeClipId}
-              onChangeMode={handleChangeCompositeMode}
               onChangeSourceVideo={setCompositeSourceVideo}
               onChangeCompositeImage={setCompositeImage}
-              onChangeBgSettings={setBgSettings}
-              onChangeOverlaySettings={setOverlaySettings}
-              onChangeFaceMaskSettings={setFaceMaskSettings}
-              onChangeStyleSettings={setStyleSettings}
+              onChangeFaceSwapSettings={setFaceSwapSettings}
               onSelectClip={(id) => setActiveCompositeClipId(id || null)}
               onGoToEngineSelect={() => setActiveMenu("plugins")}
-              onAutoConnectCompositeEngine={(m) => {
-                ensureUsableCompositePluginSelected(m, true);
+              onAutoConnectCompositeEngine={() => {
+                ensureUsableCompositePluginSelected("face-swap", true);
               }}
               onRequestComposite={handleRequestVideoComposite}
               onCancelComposite={handleCancelComposite}

@@ -7,8 +7,11 @@ import {
   ChevronRight,
   ChevronUp,
   Download,
+  Eye,
+  EyeOff,
   Film,
   ImagePlus,
+  KeyRound,
   Loader2,
   Play,
   RotateCcw,
@@ -45,6 +48,7 @@ export interface VideoGenerationRequest {
   durationSec: VideoDurationSec;
   resolution: VideoResolution;
   multiplier: number;
+  geminiApiKey?: string;
 }
 
 interface ImageToVideoWorkspaceProps {
@@ -138,6 +142,26 @@ export function ImageToVideoWorkspace({
   const [isDragging, setIsDragging] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [showRawError, setShowRawError] = useState(true);
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() => {
+    try {
+      return localStorage.getItem("kinomesh_gemini_api_key") || "";
+    } catch {
+      return "";
+    }
+  });
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (geminiApiKey.trim()) {
+        localStorage.setItem("kinomesh_gemini_api_key", geminiApiKey.trim());
+      } else {
+        localStorage.removeItem("kinomesh_gemini_api_key");
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [geminiApiKey]);
 
   useEffect(() => {
     if (errorInfo) {
@@ -250,6 +274,7 @@ export function ImageToVideoWorkspace({
       durationSec,
       resolution,
       multiplier: durationMeta.multiplier,
+      geminiApiKey: geminiApiKey.trim() || undefined,
     };
   }
 
@@ -370,14 +395,16 @@ export function ImageToVideoWorkspace({
               <span className="text-zinc-700">·</span>
               <span
                 className={
-                  serverHealth?.hasGeminiKey
+                  geminiApiKey.trim() || serverHealth?.hasGeminiKey
                     ? "text-sky-300"
                     : "text-amber-300"
                 }
               >
-                {serverHealth?.hasGeminiKey
-                  ? "서버 GEMINI_API_KEY 감지됨 · ZeroGPU 할당량과 완전 독립 실행"
-                  : "서버 GEMINI_API_KEY 미등록 (Settings > Secrets 설정 필요)"}
+                {geminiApiKey.trim()
+                  ? "사용자 입력 GEMINI_API_KEY 적용됨 · ZeroGPU 할당량과 완전 독립 실행"
+                  : serverHealth?.hasGeminiKey
+                    ? "서버 GEMINI_API_KEY 감지됨 · ZeroGPU 할당량과 완전 독립 실행"
+                    : "GEMINI_API_KEY 미등록 (아래 입력란 또는 .env에 등록 필요)"}
               </span>
             </>
           )}
@@ -390,6 +417,58 @@ export function ImageToVideoWorkspace({
             </>
           )}
         </div>
+
+        {conn.kind === "gemini-real" && (
+          <div className="flex flex-wrap items-center gap-2 border-t border-white/[0.06] pt-3">
+            <label
+              htmlFor="gemini-api-key-input"
+              className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+            >
+              <KeyRound className="h-3.5 w-3.5 text-sky-400" />
+              Gemini API Key
+            </label>
+            <div className="relative flex min-w-[260px] flex-1 items-center">
+              <input
+                id="gemini-api-key-input"
+                type={showGeminiKey ? "text" : "password"}
+                value={geminiApiKey}
+                disabled={isGenerating}
+                onChange={(e) => setGeminiApiKey(e.target.value)}
+                placeholder={
+                  serverHealth?.hasGeminiKey
+                    ? "서버 .env 키 사용 중 (다른 키로 덮어쓰려면 입력)"
+                    : "Gemini API 키를 입력하세요"
+                }
+                className="w-full rounded-lg border border-white/[0.14] bg-[#09090B] py-1.5 pl-3 pr-16 font-mono text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+              />
+              <div className="absolute right-1.5 flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setShowGeminiKey((v) => !v)}
+                  className="rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200"
+                  title={showGeminiKey ? "키 숨기기" : "키 보기"}
+                >
+                  {showGeminiKey ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                </button>
+                {geminiApiKey && (
+                  <button
+                    type="button"
+                    disabled={isGenerating}
+                    onClick={() => setGeminiApiKey("")}
+                    className="rounded p-1 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-50"
+                    title="입력한 키 지우기"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* HF_TOKEN Advisory Banner with One-Click Switch to Gemini Omni */}

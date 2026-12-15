@@ -6,3 +6,15 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# Local RTX GPU Face-Swap Worker
+local-gpu/.venv/
+local-gpu/models/
+local-gpu/__pycache__/

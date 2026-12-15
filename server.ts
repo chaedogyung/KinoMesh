@@ -160,8 +160,8 @@ function cleanupOldFreeJobs() {
   }
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+function getGeminiClient(overrideApiKey?: string): GoogleGenAI | null {
+  const apiKey = (overrideApiKey?.trim() || process.env.GEMINI_API_KEY?.trim() || "");
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -284,7 +284,7 @@ async function optimizeKoreanPromptForVideo(
     ].join("\n");
 
     const res = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-3.5-flash-lite",
       contents: {
         parts: [...imageParts, { text: instruction }],
       },
@@ -351,7 +351,7 @@ async function optimizeCompositePromptForV2V(
     parts.push({ text: instruction });
 
     const res = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
+      model: "gemini-3.5-flash-lite",
       contents: { parts },
     });
 
@@ -1073,6 +1073,516 @@ async function createServer() {
     });
   });
 
+  // 0.54. AI Prompt Interpreter for Face Swap Styling & Grading (Gemini 3.5 Flash-Lite + Fallback)
+  app.post("/api/video/faceswap/interpret-prompt", async (req, res) => {
+    const rawPrompt =
+      typeof (req.body as { prompt?: unknown })?.prompt === "string"
+        ? ((req.body as { prompt: string }).prompt || "").trim()
+        : "";
+
+    const fallbackInterpret = (text: string) => {
+      const lower = text.toLowerCase();
+      let brightness = 1;
+      let contrast = 1;
+      let saturate = 1;
+      let sepia = 0;
+      let hueRotateDeg = 0;
+      let tintColor: string | null = null;
+      let vignetteStrength = 0;
+      let softGlowStrength = 0;
+      let enableFaceEnhancer = true;
+      const tags: string[] = [];
+
+      if (/흑백|모노|느와르|black\s*and\s*white|mono|noir/i.test(lower)) {
+        saturate = 0;
+        contrast = 1.18;
+        vignetteStrength = 0.32;
+        tags.push("흑백 필름 톤");
+      } else if (/사이버|네온|블루|차가|쿨|cyber|neon|cool|blue/i.test(lower)) {
+        contrast = 1.12;
+        saturate = 1.22;
+        hueRotateDeg = -8;
+        tintColor = "rgba(45, 130, 255, 0.14)";
+        vignetteStrength = 0.24;
+        tags.push("쿨 네온 톤");
+      } else if (/골든|석양|따뜻|노을|웜|golden|sunset|warm/i.test(lower)) {
+        brightness = 1.04;
+        contrast = 1.08;
+        saturate = 1.16;
+        sepia = 0.16;
+        tintColor = "rgba(255, 165, 80, 0.14)";
+        vignetteStrength = 0.18;
+        tags.push("따뜻한 골든아워 조명");
+      } else if (/파스텔|화사|뷰티|뽀얗|밝게|pastel|bright|beauty|glow/i.test(lower)) {
+        brightness = 1.1;
+        contrast = 0.96;
+        saturate = 1.06;
+        softGlowStrength = 0.22;
+        tintColor = "rgba(255, 220, 230, 0.1)";
+        tags.push("화사한 뷰티 소프트 글로우");
+      } else if (/빈티지|레트로|필름|아날로그|vintage|retro|film/i.test(lower)) {
+        contrast = 1.06;
+        saturate = 0.85;
+        sepia = 0.28;
+        vignetteStrength = 0.3;
+        tags.push("빈티지 필름 감성");
+      } else if (/시네마|영화|드라마틱|어둡|무드|cinematic|moody|dark/i.test(lower)) {
+        brightness = 0.94;
+        contrast = 1.18;
+        saturate = 1.08;
+        vignetteStrength = 0.32;
+        tintColor = "rgba(20, 55, 90, 0.12)";
+        tags.push("시네마틱 무드 조명");
+      }
+
+      if (/선명|고화질|스튜디오|또렷|sharp|studio|hd/i.test(lower)) {
+        contrast = Math.max(contrast, 1.1);
+        brightness = Math.max(brightness, 1.04);
+        enableFaceEnhancer = true;
+        tags.push("HD 선명 보정");
+      }
+      if (/부드럽|몽환|소프트|soft|dreamy/i.test(lower)) {
+        softGlowStrength = Math.max(softGlowStrength, 0.2);
+        tags.push("소프트 글로우");
+      }
+
+      return {
+        summaryKo: tags.length > 0 ? tags.join(" · ") : "프롬프트 기반 자연 보정",
+        enableFaceEnhancer,
+        brightness,
+        contrast,
+        saturate,
+        sepia,
+        hueRotateDeg,
+        tintColor,
+        vignetteStrength,
+        softGlowStrength,
+      };
+    };
+
+    if (!rawPrompt) {
+      return res.json({
+        recipe: {
+          summaryKo: "기본 자연 보정",
+          enableFaceEnhancer: true,
+          brightness: 1,
+          contrast: 1,
+          saturate: 1,
+          sepia: 0,
+          hueRotateDeg: 0,
+          tintColor: null,
+          vignetteStrength: 0,
+          softGlowStrength: 0,
+        },
+        source: "default",
+      });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.json({ recipe: fallbackInterpret(rawPrompt), source: "fallback" });
+    }
+
+    try {
+      const resp = await ai.models.generateContent({
+        model: "gemini-3.5-flash-lite",
+        contents: [
+          `You are a professional film colorist and face-swap finishing director.`,
+          `Convert the user's Korean/English face-swap styling prompt into a JSON color-grading & finishing recipe.`,
+          `User prompt: "${rawPrompt}"`,
+          `Return ONLY valid JSON with these exact keys:`,
+          `- summaryKo: concise Korean summary (<= 36 chars) describing the applied look`,
+          `- enableFaceEnhancer: boolean (true for sharp/clean/HD/beauty/studio, false only if user wants raw/lo-fi)`,
+          `- brightness: number between 0.78 and 1.25 (1.0 = neutral)`,
+          `- contrast: number between 0.82 and 1.32 (1.0 = neutral)`,
+          `- saturate: number between 0.0 and 1.5 (1.0 = neutral, 0.0 = black & white)`,
+          `- sepia: number between 0.0 and 0.6 (0.0 = none)`,
+          `- hueRotateDeg: number between -25 and 25 (0 = neutral)`,
+          `- tintColor: CSS rgba string with alpha 0.06..0.22 (e.g. "rgba(255, 165, 85, 0.14)") or null`,
+          `- vignetteStrength: number between 0.0 and 0.48 (0.0 = none)`,
+          `- softGlowStrength: number between 0.0 and 0.30 (0.0 = none)`,
+        ].join("\n"),
+        config: {
+          responseMimeType: "application/json",
+          temperature: 0.2,
+        },
+      });
+
+      const parsed = JSON.parse(resp.text || "{}") as Record<string, unknown>;
+      const clamp = (v: unknown, min: number, max: number, def: number) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+      };
+      const tint =
+        typeof parsed.tintColor === "string" &&
+        /^rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0?\.\d+\s*\)$/i.test(
+          parsed.tintColor.trim()
+        )
+          ? parsed.tintColor.trim()
+          : null;
+
+      return res.json({
+        recipe: {
+          summaryKo:
+            typeof parsed.summaryKo === "string" && parsed.summaryKo.trim()
+              ? parsed.summaryKo.trim().slice(0, 60)
+              : fallbackInterpret(rawPrompt).summaryKo,
+          enableFaceEnhancer:
+            typeof parsed.enableFaceEnhancer === "boolean"
+              ? parsed.enableFaceEnhancer
+              : true,
+          brightness: clamp(parsed.brightness, 0.78, 1.25, 1),
+          contrast: clamp(parsed.contrast, 0.82, 1.32, 1),
+          saturate: clamp(parsed.saturate, 0, 1.5, 1),
+          sepia: clamp(parsed.sepia, 0, 0.6, 0),
+          hueRotateDeg: clamp(parsed.hueRotateDeg, -25, 25, 0),
+          tintColor: tint,
+          vignetteStrength: clamp(parsed.vignetteStrength, 0, 0.48, 0),
+          softGlowStrength: clamp(parsed.softGlowStrength, 0, 0.3, 0),
+        },
+        source: "gemini",
+      });
+    } catch (err) {
+      console.warn(
+        "[/api/video/faceswap/interpret-prompt] fallback:",
+        extractErrorText(err)
+      );
+      return res.json({ recipe: fallbackInterpret(rawPrompt), source: "fallback" });
+    }
+  });
+
+  // 0.55. Deep-Learning GPU Face Swap Preview (InsightFace InSwapper via tonyassi/face-swap)
+  app.post("/api/video/faceswap/preview", async (req, res) => {
+    try {
+      const {
+        sourceFaceBase64,
+        sourceFaceMimeType = "image/jpeg",
+        targetFrameBase64,
+        targetFrameMimeType = "image/jpeg",
+      }: {
+        sourceFaceBase64?: string;
+        sourceFaceMimeType?: string;
+        targetFrameBase64?: string;
+        targetFrameMimeType?: string;
+      } = req.body ?? {};
+
+      if (!sourceFaceBase64 || !targetFrameBase64) {
+        return res.status(400).json({
+          error: "인물 사진과 원본 영상 프레임 데이터가 모두 필요합니다.",
+        });
+      }
+
+      // 1) Prefer Local RTX GPU Face-Swap Server if running on http://127.0.0.1:8765
+      const localGpuBase = (
+        process.env.LOCAL_GPU_FACESWAP_URL || "http://127.0.0.1:8765"
+      ).replace(/\/$/, "");
+      try {
+        const probeCtrl = new AbortController();
+        const probeTimer = setTimeout(() => probeCtrl.abort(), 600);
+        const healthRes = await fetch(`${localGpuBase}/health`, {
+          signal: probeCtrl.signal,
+        });
+        clearTimeout(probeTimer);
+        if (healthRes.ok) {
+          const localRes = await fetch(`${localGpuBase}/preview`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sourceFaceBase64, targetFrameBase64 }),
+          });
+          if (localRes.ok) {
+            const localData = (await localRes.json()) as {
+              previewDataUrl?: string;
+              provider?: string;
+            };
+            if (localData.previewDataUrl) {
+              return res.json({
+                previewDataUrl: localData.previewDataUrl,
+                usedSpaceId: `로컬 RTX GPU (${localData.provider || "GPU"})`,
+              });
+            }
+          }
+        }
+      } catch {
+        // Local GPU server not running; fall through to Hugging Face free GPU
+      }
+
+      const hfToken = getConfiguredHfToken();
+      const clientOptions = hfToken
+        ? ({ token: hfToken as `hf_${string}` } as Parameters<typeof Client.connect>[1])
+        : undefined;
+
+      const client = await Client.connect("tonyassi/face-swap", clientOptions);
+
+      const srcBlob = new Blob([Buffer.from(sourceFaceBase64, "base64")], {
+        type: sourceFaceMimeType || "image/jpeg",
+      });
+      const dstBlob = new Blob([Buffer.from(targetFrameBase64, "base64")], {
+        type: targetFrameMimeType || "image/jpeg",
+      });
+
+      const result = (await client.predict("/swap_faces", {
+        src_img: srcBlob,
+        dest_img: dstBlob,
+      })) as { data?: unknown[] };
+
+      const first = Array.isArray(result?.data) ? result.data[0] : null;
+      const outUrl =
+        typeof first === "string"
+          ? first
+          : first && typeof first === "object"
+            ? String((first as { url?: string; path?: string }).url || "")
+            : "";
+
+      if (!outUrl || !outUrl.startsWith("http")) {
+        return res.status(502).json({
+          error: "딥러닝 얼굴 합성 미리보기 이미지를 반환받지 못했습니다.",
+        });
+      }
+
+      const dlRes = await fetch(outUrl, {
+        headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined,
+      });
+      if (!dlRes.ok) {
+        return res.status(502).json({
+          error: `미리보기 이미지 다운로드 실패 (HTTP ${dlRes.status})`,
+        });
+      }
+      const outBuf = Buffer.from(await dlRes.arrayBuffer());
+      const outMime = dlRes.headers.get("content-type") || "image/png";
+      return res.json({
+        previewDataUrl: `data:${outMime};base64,${outBuf.toString("base64")}`,
+        usedSpaceId: "tonyassi/face-swap",
+      });
+    } catch (err) {
+      const detail = extractErrorText(err);
+      console.error("[/api/video/faceswap/preview] error:", detail);
+      return res.status(502).json({
+        error: `딥러닝 미리보기 생성 실패: ${detail.slice(0, 220)}`,
+      });
+    }
+  });
+
+  // 0.56. Deep-Learning GPU Video Face Swap (Sarvesh213/video-face-swap A10G + GFPGAN, fallback MarkoVidrih/video-face-swap)
+  app.post("/api/video/faceswap/start", async (req, res) => {
+    try {
+      const {
+        sourceFaceBase64,
+        sourceFaceMimeType = "image/jpeg",
+        sourceFaceFileName = "face.jpg",
+        targetVideoBase64,
+        targetVideoMimeType = "video/mp4",
+        targetVideoFileName = "source.mp4",
+        enableFaceEnhancer = true,
+      }: {
+        sourceFaceBase64?: string;
+        sourceFaceMimeType?: string;
+        sourceFaceFileName?: string;
+        targetVideoBase64?: string;
+        targetVideoMimeType?: string;
+        targetVideoFileName?: string;
+        enableFaceEnhancer?: boolean;
+      } = req.body ?? {};
+
+      if (!sourceFaceBase64 || !targetVideoBase64) {
+        return res.status(400).json({
+          error: "원본 영상과 합성할 인물 사진이 모두 필요합니다.",
+        });
+      }
+
+      const jobId = `faceswap-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const job: FreeVideoJobState = {
+        status: "in_progress",
+        stageLabel: "1단계: 딥러닝 GPU 얼굴 합성 서버(NVIDIA A10G + GFPGAN)에 연결 중...",
+        optimizedPrompt: enableFaceEnhancer
+          ? "InsightFace + GFPGAN HD Face Restoration"
+          : "InsightFace Neural Face Swap",
+        createdAt: Date.now(),
+      };
+      freeVideoJobs.set(jobId, job);
+
+      const hfToken = getConfiguredHfToken();
+      const clientOptions = hfToken
+        ? ({ token: hfToken as `hf_${string}` } as Parameters<typeof Client.connect>[1])
+        : undefined;
+
+      const faceBuffer = Buffer.from(sourceFaceBase64, "base64");
+      const videoBuffer = Buffer.from(targetVideoBase64, "base64");
+      const localGpuBase = (
+        process.env.LOCAL_GPU_FACESWAP_URL || "http://127.0.0.1:8765"
+      ).replace(/\/$/, "");
+
+      void (async () => {
+        // 0) Try Local RTX 5060 GPU Server first if running
+        try {
+          const probeCtrl = new AbortController();
+          const probeTimer = setTimeout(() => probeCtrl.abort(), 600);
+          const healthRes = await fetch(`${localGpuBase}/health`, {
+            signal: probeCtrl.signal,
+          });
+          clearTimeout(probeTimer);
+          if (healthRes.ok) {
+            job.stageLabel =
+              "2단계: 내 노트북 RTX GPU 서버(127.0.0.1:8765)에서 고속 딥러닝 얼굴 합성 중...";
+            const localRes = await fetch(`${localGpuBase}/swap-video`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sourceFaceBase64,
+                targetVideoBase64,
+                targetVideoFileName,
+              }),
+            });
+            if (localRes.ok) {
+              const localData = (await localRes.json()) as {
+                videoBase64?: string;
+                mimeType?: string;
+                provider?: string;
+              };
+              if (localData.videoBase64) {
+                const outBuf = Buffer.from(localData.videoBase64, "base64");
+                const outMime = localData.mimeType || "video/mp4";
+                cacheVideoBuffer(jobId, outBuf, outMime);
+                job.status = "completed";
+                job.stageLabel = "내 노트북 RTX GPU 얼굴 합성 완료!";
+                job.videoUrl = `/api/video/gemini/media/${encodeURIComponent(jobId)}`;
+                job.mimeType = outMime;
+                job.usedSpaceId = `로컬 RTX GPU (${localData.provider || "GPU"})`;
+                return;
+              }
+            }
+          }
+        } catch (localErr) {
+          console.warn(
+            "[faceswap] local GPU server not reachable, using HF cloud:",
+            extractErrorText(localErr)
+          );
+        }
+        const extractGradioFileUrl = (data: unknown): string => {
+          const item = Array.isArray(data) ? data[0] : data;
+          if (!item) return "";
+          if (typeof item === "string" && item.startsWith("http")) return item;
+          if (typeof item === "object") {
+            const obj = item as {
+              url?: string;
+              video?: { url?: string };
+              path?: string;
+            };
+            if (obj.url && obj.url.startsWith("http")) return obj.url;
+            if (obj.video?.url && obj.video.url.startsWith("http")) return obj.video.url;
+          }
+          return "";
+        };
+
+        const spaces: Array<{
+          id: string;
+          label: string;
+          run: (client: Awaited<ReturnType<typeof Client.connect>>) => Promise<{ data?: unknown[] }>;
+        }> = [
+          {
+            id: "Sarvesh213/video-face-swap",
+            label: "NVIDIA A10G GPU · InsightFace + GFPGAN",
+            run: async (client) => {
+              const faceFile = new File([faceBuffer], sourceFaceFileName, {
+                type: sourceFaceMimeType || "image/jpeg",
+              });
+              const videoFile = new File([videoBuffer], targetVideoFileName, {
+                type: targetVideoMimeType || "video/mp4",
+              });
+              return (await client.predict("/predict", {
+                source_file: faceFile,
+                target_file: videoFile,
+                do_face_enhancer: Boolean(enableFaceEnhancer),
+              })) as { data?: unknown[] };
+            },
+          },
+          {
+            id: "MarkoVidrih/video-face-swap",
+            label: "InsightFace Video Face Swap (백업 서버)",
+            run: async (client) => {
+              const faceBlob = new Blob([faceBuffer], {
+                type: sourceFaceMimeType || "image/jpeg",
+              });
+              const videoBlob = new Blob([videoBuffer], {
+                type: targetVideoMimeType || "video/mp4",
+              });
+              return (await client.predict("/predict", [
+                faceBlob,
+                videoBlob,
+              ])) as { data?: unknown[] };
+            },
+          },
+        ];
+
+        const errors: string[] = [];
+
+        for (const sp of spaces) {
+          try {
+            job.stageLabel = `2단계: ${sp.id} (${sp.label})에서 프레임별 딥러닝 얼굴 합성 중... (영상 길이에 따라 30초~3분 소요)`;
+            const client = await Client.connect(sp.id, clientOptions);
+            const result = await sp.run(client);
+            const outUrl = extractGradioFileUrl(result?.data);
+            if (!outUrl) {
+              throw new Error("합성 결과 영상 URL을 반환받지 못했습니다.");
+            }
+
+            job.stageLabel = "3단계: 합성 완료된 고화질 영상 다운로드 및 스트리밍 준비 중...";
+            const dlRes = await fetch(outUrl, {
+              headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined,
+            });
+            if (!dlRes.ok) {
+              throw new Error(`결과 영상 다운로드 실패 (HTTP ${dlRes.status})`);
+            }
+            const outBuf = Buffer.from(await dlRes.arrayBuffer());
+            if (outBuf.length < 1024) {
+              throw new Error("다운로드된 영상 파일이 비어 있습니다.");
+            }
+            const outMime = dlRes.headers.get("content-type")?.includes("webm")
+              ? "video/webm"
+              : "video/mp4";
+
+            cacheVideoBuffer(jobId, outBuf, outMime);
+            job.status = "completed";
+            job.stageLabel = "딥러닝 AI 얼굴 합성 완료!";
+            job.videoUrl = `/api/video/gemini/media/${encodeURIComponent(jobId)}`;
+            job.mimeType = outMime;
+            job.usedSpaceId = sp.id;
+            return;
+          } catch (spErr) {
+            const detail = extractErrorText(spErr);
+            console.warn(`[faceswap] ${sp.id} failed:`, detail);
+            errors.push(`${sp.id}: ${detail.slice(0, 140)}`);
+          }
+        }
+
+        job.status = "failed";
+        job.error = `딥러닝 GPU 얼굴 합성 서버 호출에 실패했습니다. (${errors.join(" / ")})`;
+      })();
+
+      return res.json({ jobId, status: job.status });
+    } catch (err) {
+      const detail = extractErrorText(err);
+      return res.status(500).json({ error: detail || "얼굴 합성 작업을 시작하지 못했습니다." });
+    }
+  });
+
+  app.get("/api/video/faceswap/status/:jobId", (req, res) => {
+    const jobId = req.params.jobId?.trim();
+    const job = jobId ? freeVideoJobs.get(jobId) : undefined;
+    if (!job) {
+      return res.status(404).json({
+        error: "진행 중인 딥러닝 얼굴 합성 작업을 찾을 수 없습니다.",
+      });
+    }
+    return res.json({
+      status: job.status,
+      stageLabel: job.stageLabel,
+      videoUrl: job.videoUrl,
+      mimeType: job.mimeType,
+      usedSpaceId: job.usedSpaceId,
+      error: job.error,
+    });
+  });
+
   // 0.6. External AI Video Composite API Proxy (ComfyUI / Custom GPU Webhook)
   app.post("/api/video/composite/external", async (req, res) => {
     try {
@@ -1244,6 +1754,7 @@ async function createServer() {
         aspectRatio = "16:9",
         durationSec = 6,
         resolution = "720p",
+        apiKey: bodyApiKey,
       }: {
         images?: UploadedImagePayload[];
         prompt?: string;
@@ -1251,6 +1762,7 @@ async function createServer() {
         aspectRatio?: "16:9" | "9:16";
         durationSec?: number;
         resolution?: "720p" | "1080p";
+        apiKey?: string;
       } = req.body ?? {};
 
       if (!Array.isArray(images) || images.length === 0 || images.length > 6) {
@@ -1264,12 +1776,20 @@ async function createServer() {
         return res.status(400).json({ error: "프롬프트를 입력해 주세요." });
       }
 
-      const ai = getGeminiClient();
-      const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
+      const headerApiKey =
+        typeof req.headers["x-gemini-api-key"] === "string"
+          ? req.headers["x-gemini-api-key"].trim()
+          : "";
+      const apiKey =
+        (typeof bodyApiKey === "string" ? bodyApiKey.trim() : "") ||
+        headerApiKey ||
+        process.env.GEMINI_API_KEY?.trim() ||
+        "";
+      const ai = getGeminiClient(apiKey);
       if (!ai || !apiKey) {
         return res.status(400).json({
           error:
-            "GEMINI_API_KEY가 설정되어 있지 않습니다. Settings > Secrets에 유료 API 키를 등록하거나 다른 영상 엔진을 선택해 주세요.",
+            "GEMINI_API_KEY가 설정되어 있지 않습니다. 화면에서 API 키를 입력하거나 .env 파일에 GEMINI_API_KEY를 등록해 주세요.",
           diagnostics: {
             executedEngine: "Gemini Omni 1.2 Flash",
             providerTarget: "gemini-omni-1.2-flash",
@@ -1314,7 +1834,7 @@ async function createServer() {
 
       const interaction = (await ai.interactions.create(
         {
-          model: "gemini-omni-1.2-flash",
+          model: "gemini-omni-flash-preview",
           input: inputParts,
           background: true,
           store: true,
@@ -1386,8 +1906,12 @@ async function createServer() {
         });
       }
 
-      const ai = getGeminiClient();
-      const apiKey = process.env.GEMINI_API_KEY?.trim() || "";
+      const headerApiKey =
+        typeof req.headers["x-gemini-api-key"] === "string"
+          ? req.headers["x-gemini-api-key"].trim()
+          : "";
+      const apiKey = headerApiKey || process.env.GEMINI_API_KEY?.trim() || "";
+      const ai = getGeminiClient(apiKey);
       if (!ai || !apiKey) {
         return res.status(400).json({ error: "GEMINI_API_KEY가 설정되어 있지 않습니다." });
       }

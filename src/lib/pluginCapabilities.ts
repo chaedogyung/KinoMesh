@@ -192,7 +192,7 @@ export function getIndependentAlternativePlugins(
 
 export function isPluginReadyForComposite(
   plugin: AiPlugin | undefined,
-  mode: CompositeMode
+  _mode?: CompositeMode
 ): boolean {
   if (!plugin || !plugin.enabled) return false;
   const conn = getPluginConnectionInfo(plugin);
@@ -200,9 +200,6 @@ export function isPluginReadyForComposite(
   const remaining = Math.max(0, plugin.quotaLimit - plugin.usedTokens);
   if (remaining <= 0) return false;
 
-  if (mode === "ai-style-fusion") {
-    return conn.kind === "free-hf" || conn.kind === "external-api";
-  }
   return conn.kind === "free-local-ai" || conn.kind === "external-api";
 }
 
@@ -238,32 +235,8 @@ export function pickBestUsablePluginId(plugins: AiPlugin[]): string {
 
 export function pickBestCompositePluginId(
   plugins: AiPlugin[],
-  mode: CompositeMode
+  mode: CompositeMode = "face-swap"
 ): string {
-  if (mode === "ai-style-fusion") {
-    const ltx = plugins.find(
-      (p) => p.id === "ltx-hf-free" && isPluginReadyForComposite(p, mode)
-    );
-    if (ltx) return ltx.id;
-
-    const anyFreeHf = plugins.find(
-      (p) =>
-        getPluginConnectionInfo(p).kind === "free-hf" &&
-        isPluginReadyForComposite(p, mode)
-    );
-    if (anyFreeHf) return anyFreeHf.id;
-
-    const ext = plugins.find(
-      (p) =>
-        getPluginConnectionInfo(p).kind === "external-api" &&
-        isPluginReadyForComposite(p, mode)
-    );
-    if (ext) return ext.id;
-
-    const fallbackLtx = plugins.find((p) => p.id === "ltx-hf-free");
-    return fallbackLtx?.id ?? pickBestUsablePluginId(plugins);
-  }
-
   const localMatte = plugins.find(
     (p) =>
       getPluginConnectionInfo(p).kind === "free-local-ai" &&

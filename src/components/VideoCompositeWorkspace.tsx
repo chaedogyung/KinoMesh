@@ -1,21 +1,24 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ArrowRight,
   Film,
   ImagePlus,
-  Layers,
   Loader2,
   Play,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Upload,
+  UserRound,
   X,
 } from "lucide-react";
-import { FACE_MASK_PRESETS, getFaceMaskPreset } from "../data/faceMaskPresets";
-import { renderCompositePreviewSnapshot } from "../lib/aiMattingCompositor";
-import { renderFaceMaskPreviewSnapshot } from "../lib/faceMaskTracker";
+import { renderFaceSwapPreviewSnapshot } from "../lib/faceSwapRenderer";
+import { applyPromptGradeToImageDataUrl } from "../lib/promptVideoGrader";
+import {
+  generateDeepFaceSwapPreview,
+  interpretFaceSwapPrompt,
+} from "../lib/videoApi";
 import { formatFileSize, processUploadedImageFiles } from "../lib/imageUtils";
 import {
   getPluginConnectionInfo,
@@ -26,16 +29,15 @@ import {
   formatDurationKo,
   processUploadedVideoFile,
 } from "../lib/videoFileUtils";
-import type {
-  BackgroundReplaceSettings,
-  CompositeMode,
-  CompositeProgress,
-  CompositeVideoClip,
-  FaceMaskSettings,
-  ImageOverlaySettings,
-  OverlayBlendMode,
-  StyleFusionSettings,
-  UploadedSourceVideo,
+import {
+  DEFAULT_FACE_SWAP_SETTINGS,
+  NEUTRAL_PROMPT_RECIPE,
+  type CompositeMode,
+  type CompositeProgress,
+  type CompositeVideoClip,
+  type FaceSwapSettings,
+  type PromptVisualRecipe,
+  type UploadedSourceVideo,
 } from "../types/composite";
 import type { AiPlugin } from "../types/plugin";
 import type { UploadedSourceImage } from "../types/video";
@@ -44,93 +46,47 @@ import { VideoCompareMonitor } from "./VideoCompareMonitor";
 export interface VideoCompositeRequest {
   mode: CompositeMode;
   sourceVideo: UploadedSourceVideo;
-  compositeImage: UploadedSourceImage | null;
-  bgSettings: BackgroundReplaceSettings;
-  overlaySettings: ImageOverlaySettings;
-  faceMaskSettings: FaceMaskSettings;
-  styleSettings: StyleFusionSettings;
+  compositeImage: UploadedSourceImage;
+  faceSwapSettings: FaceSwapSettings;
+  promptRecipe: PromptVisualRecipe;
   multiplier: number;
 }
 
+const STYLE_PROMPT_PRESETS = [
+  "따뜻한 골든아워 시네마틱 조명과 자연스러운 피부톤",
+  "차가운 네온 블루 사이버펑크 야경 분위기",
+  "화사하고 부드러운 파스텔 뷰티 스튜디오 조명",
+  "클래식 흑백 필름 느와르 스타일",
+  "빈티지 아날로그 필름 감성",
+];
+
+const SCENE_EDIT_PROMPT_PRESETS = [
+  "우아한 빨간 이브닝 드레스로 바꾸고 배경을 석양 해변으로 변경",
+  "화이트 정장 스타일로 바꾸고 배경을 밝은 모던 카페로 변경",
+  "블랙 가죽 재킷과 야경 네온 도시 루프탑 배경으로 변경",
+  "화사한 봄날 벚꽃 공원 배경과 파스텔 원피스로 변경",
+];
+
 interface VideoCompositeWorkspaceProps {
   activePlugin: AiPlugin;
-  mode: CompositeMode;
   sourceVideo: UploadedSourceVideo | null;
   compositeImage: UploadedSourceImage | null;
-  bgSettings: BackgroundReplaceSettings;
-  overlaySettings: ImageOverlaySettings;
-  faceMaskSettings: FaceMaskSettings;
-  styleSettings: StyleFusionSettings;
+  faceSwapSettings: FaceSwapSettings;
   isCompositing: boolean;
   progress: CompositeProgress | null;
   errorMsg: string | null;
   clips: CompositeVideoClip[];
   activeClipId: string | null;
-  onChangeMode: (next: CompositeMode) => void;
   onChangeSourceVideo: (next: UploadedSourceVideo | null) => void;
   onChangeCompositeImage: (next: UploadedSourceImage | null) => void;
-  onChangeBgSettings: (next: BackgroundReplaceSettings) => void;
-  onChangeOverlaySettings: (next: ImageOverlaySettings) => void;
-  onChangeFaceMaskSettings: (next: FaceMaskSettings) => void;
-  onChangeStyleSettings: (next: StyleFusionSettings) => void;
+  onChangeFaceSwapSettings: (next: FaceSwapSettings) => void;
   onSelectClip: (clipId: string) => void;
   onGoToEngineSelect: () => void;
-  onAutoConnectCompositeEngine: (mode: CompositeMode) => void;
+  onAutoConnectCompositeEngine: () => void;
   onRequestComposite: (req: VideoCompositeRequest) => void;
   onCancelComposite: () => void;
   onNotify: (msg: string) => void;
 }
-
-const MODE_TABS: Array<{
-  id: CompositeMode;
-  label: string;
-  desc: string;
-  imageLabel: string;
-  imageHint: string;
-}> = [
-  {
-    id: "background-replace",
-    label: "AI 배경 교체",
-    desc: "AI 인물 매팅 신경망으로 움직이는 피사체를 분리하고 업로드한 배경 이미지로 자연스럽게 교체합니다.",
-    imageLabel: "2. 새 배경 이미지 업로드",
-    imageHint: "원본 영상의 인물 뒤에 합성할 배경 사진(JPG·PNG·WebP)",
-  },
-  {
-    id: "image-overlay",
-    label: "이미지 오버레이",
-    desc: "소품·로고·그래픽 이미지를 원본 영상 위 또는 움직이는 인물 뒤(AI 매팅 레이어)에 자연스럽게 합성합니다.",
-    imageLabel: "2. 덧씌울 이미지 업로드",
-    imageHint: "투명 배경 PNG 또는 합성할 그래픽·소품 이미지",
-  },
-  {
-    id: "face-track-mask",
-    label: "얼굴 추적 마스크",
-    desc: "468포인트 AI 얼굴 랜드마크 추적으로 영상 속 얼굴의 위치·각도·기울기를 따라 캐릭터 마스크와 스티커를 자연스럽게 합성합니다.",
-    imageLabel: "2. 일러스트 마스크 · 스티커 선택",
-    imageHint: "기본 제공 일러스트 마스크·액세서리·모자이크 프리셋",
-  },
-  {
-    id: "ai-style-fusion",
-    label: "AI 스타일 · 장면 재합성",
-    desc: "참조 이미지의 분위기·조명·화풍을 원본 영상의 움직임에 맞춰 무료 GPU Video-to-Video 모델로 재합성합니다.",
-    imageLabel: "2. 스타일 · 장면 참조 이미지",
-    imageHint: "조명·색감·질감을 참고할 이미지 (선택 가능)",
-  },
-];
-
-const BLEND_MODES: Array<{ id: OverlayBlendMode; label: string }> = [
-  { id: "source-over", label: "일반" },
-  { id: "screen", label: "스크린 (밝게)" },
-  { id: "multiply", label: "곱하기 (어둡게)" },
-  { id: "overlay", label: "오버레이" },
-  { id: "soft-light", label: "소프트라이트" },
-];
-
-const STYLE_PROMPT_CUES = [
-  "참조 이미지의 야경 네온 조명과 색감을 원본 영상 전체에 자연스럽게 융합한다",
-  "원본 인물의 움직임은 유지하고 배경과 빛을 참조 이미지의 시네마틱 필름 분위기로 전환한다",
-  "참조 이미지의 따뜻한 석양빛과 부드러운 화풍 질감을 영상에 입힌다",
-];
 
 function formatClipTime(ts: number): string {
   return new Date(ts).toLocaleTimeString("ko-KR", {
@@ -142,25 +98,17 @@ function formatClipTime(ts: number): string {
 
 export function VideoCompositeWorkspace({
   activePlugin,
-  mode,
   sourceVideo,
   compositeImage,
-  bgSettings,
-  overlaySettings,
-  faceMaskSettings,
-  styleSettings,
+  faceSwapSettings,
   isCompositing,
   progress,
   errorMsg,
   clips,
   activeClipId,
-  onChangeMode,
   onChangeSourceVideo,
   onChangeCompositeImage,
-  onChangeBgSettings,
-  onChangeOverlaySettings,
-  onChangeFaceMaskSettings,
-  onChangeStyleSettings,
+  onChangeFaceSwapSettings,
   onSelectClip,
   onGoToEngineSelect,
   onAutoConnectCompositeEngine,
@@ -174,10 +122,18 @@ export function VideoCompositeWorkspace({
 
   const [isDraggingVideo, setIsDraggingVideo] = useState(false);
   const [isDraggingImage, setIsDraggingImage] = useState(false);
-  const [isLoadingVideo, setIsLoadingVideo] = useState(false);
-  const [isPreviewRendering, setIsPreviewRendering] = useState(false);
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const [detectedFaceCount, setDetectedFaceCount] = useState<number | null>(
+  const [rawDeepPreviewUrl, setRawDeepPreviewUrl] = useState<string | null>(
+    null
+  );
+  const [deepPreviewUrl, setDeepPreviewUrl] = useState<string | null>(null);
+  const [deepPreviewRefreshKey, setDeepPreviewRefreshKey] = useState(0);
+  const [promptRecipe, setPromptRecipe] = useState<PromptVisualRecipe>(
+    NEUTRAL_PROMPT_RECIPE
+  );
+  const [isInterpretingPrompt, setIsInterpretingPrompt] = useState(false);
+  const [detectedVideoFaces, setDetectedVideoFaces] = useState<number | null>(
     null
   );
   const [elapsedSec, setElapsedSec] = useState(0);
@@ -194,1439 +150,1072 @@ export function VideoCompositeWorkspace({
     return () => window.clearInterval(timer);
   }, [isCompositing]);
 
-  const activeTab =
-    MODE_TABS.find((t) => t.id === mode) ?? MODE_TABS[0];
-  const conn = getPluginConnectionInfo(activePlugin);
-  const health = getHealthStatus(activePlugin);
-  const isEngineCompatible = isPluginReadyForComposite(activePlugin, mode);
-  const remainingTokens = Math.max(
-    0,
-    activePlugin.quotaLimit - activePlugin.usedTokens
-  );
+  const activeClip = clips.find((c) => c.id === activeClipId) ?? null;
 
-  const multiplier =
-    mode === "ai-style-fusion"
-      ? styleSettings.durationSec === 6
-        ? 1.5
-        : 1.0
-      : 1.0;
-  const estimatedCost = calculateRunCost(activePlugin, multiplier, null);
-
-  const activeClip = activeClipId
-    ? clips.find((c) => c.id === activeClipId) ?? null
-    : null;
-
-  const canShowLivePreview =
-    !isCompositing &&
-    !activeClip &&
-    Boolean(sourceVideo) &&
-    (mode === "face-track-mask" ||
-      ((mode === "background-replace" || mode === "image-overlay") &&
-        Boolean(compositeImage)));
-
-  // Live snapshot composite preview on keyframe when inputs/settings change
+  // Interpret user prompt into a structured PromptVisualRecipe via Gemini (debounced)
   useEffect(() => {
-    if (!canShowLivePreview || !sourceVideo) {
+    const trimmed = faceSwapSettings.prompt.trim();
+    if (!trimmed) {
+      setPromptRecipe(NEUTRAL_PROMPT_RECIPE);
+      setIsInterpretingPrompt(false);
       return;
     }
-    const canvas = previewCanvasRef.current;
-    if (!canvas) return;
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setIsInterpretingPrompt(true);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const { recipe } = await interpretFaceSwapPrompt(
+          trimmed,
+          controller.signal
+        );
+        if (!cancelled) {
+          setPromptRecipe(recipe);
+        }
+      } catch {
+        // ignore abort/transient errors
+      } finally {
+        if (!cancelled) {
+          setIsInterpretingPrompt(false);
+        }
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [faceSwapSettings.prompt]);
+
+  // 1) Fetch raw deep-learning InsightFace preview only when source video or face photo changes
+  useEffect(() => {
+    if (activeClip) return;
+    if (
+      !sourceVideo ||
+      !compositeImage ||
+      faceSwapSettings.engineMode !== "deep-gpu"
+    ) {
+      setRawDeepPreviewUrl(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let cancelled = false;
+    setIsPreviewLoading(true);
+    setPreviewError(null);
+    setDetectedVideoFaces(null);
+
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await generateDeepFaceSwapPreview({
+          sourceFaceBase64: compositeImage.aiBase64Data,
+          sourceFaceMimeType: compositeImage.aiMimeType,
+          targetFrameBase64: sourceVideo.keyframeBase64,
+          targetFrameMimeType: sourceVideo.keyframeMimeType,
+          signal: controller.signal,
+        });
+        if (!cancelled) {
+          setRawDeepPreviewUrl(res.previewDataUrl);
+        }
+      } catch (err) {
+        if (
+          cancelled ||
+          (err instanceof DOMException && err.name === "AbortError")
+        ) {
+          return;
+        }
+        setRawDeepPreviewUrl(null);
+        setDeepPreviewUrl(null);
+        setPreviewError(
+          err instanceof Error
+            ? err.message
+            : "딥러닝 얼굴 합성 미리보기를 생성하지 못했습니다."
+        );
+      } finally {
+        if (!cancelled) {
+          setIsPreviewLoading(false);
+        }
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [
+    sourceVideo,
+    compositeImage,
+    faceSwapSettings.engineMode,
+    activeClip,
+    deepPreviewRefreshKey,
+  ]);
+
+  // 2) Apply prompt grading instantaneously on top of the cached deep-learning preview
+  useEffect(() => {
+    if (!rawDeepPreviewUrl) {
+      setDeepPreviewUrl(null);
+      return;
+    }
+    let cancelled = false;
+    void applyPromptGradeToImageDataUrl(rawDeepPreviewUrl, promptRecipe).then(
+      (graded) => {
+        if (!cancelled) setDeepPreviewUrl(graded);
+      }
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [rawDeepPreviewUrl, promptRecipe]);
+
+  // 3) Fast local MediaPipe 2D preview (with live prompt grading)
+  useEffect(() => {
+    if (activeClip) return;
+    if (faceSwapSettings.engineMode !== "fast-local") return;
+    if (!sourceVideo || !compositeImage || !previewCanvasRef.current) {
+      setDetectedVideoFaces(null);
+      setPreviewError(null);
+      return;
+    }
 
     let cancelled = false;
+    setIsPreviewLoading(true);
+    setPreviewError(null);
+
     const timer = window.setTimeout(async () => {
-      setIsPreviewRendering(true);
-      setPreviewError(null);
       try {
-        if (mode === "face-track-mask") {
-          const { detectedFaces } = await renderFaceMaskPreviewSnapshot({
-            canvas,
-            keyframeDataUrl: sourceVideo.keyframeDataUrl,
-            settings: faceMaskSettings,
-          });
-          if (!cancelled) setDetectedFaceCount(detectedFaces);
-        } else if (
-          compositeImage &&
-          (mode === "background-replace" || mode === "image-overlay")
-        ) {
-          setDetectedFaceCount(null);
-          await renderCompositePreviewSnapshot({
-            canvas,
-            keyframeDataUrl: sourceVideo.keyframeDataUrl,
-            compositeImageUrl: compositeImage.previewUrl,
-            mode,
-            bgSettings,
-            overlaySettings,
-          });
+        if (!previewCanvasRef.current) return;
+        const result = await renderFaceSwapPreviewSnapshot({
+          canvas: previewCanvasRef.current,
+          keyframeDataUrl: sourceVideo.keyframeDataUrl,
+          faceImageUrl: compositeImage.previewUrl,
+          settings: faceSwapSettings,
+          promptRecipe,
+        });
+        if (!cancelled) {
+          setDetectedVideoFaces(result.detectedVideoFaces);
         }
       } catch (err) {
         if (!cancelled) {
+          setDetectedVideoFaces(null);
           setPreviewError(
             err instanceof Error
               ? err.message
-              : "실시간 합성 미리보기를 생성하지 못했습니다."
+              : "미리보기 얼굴 합성을 생성하지 못했습니다."
           );
         }
       } finally {
-        if (!cancelled) setIsPreviewRendering(false);
+        if (!cancelled) {
+          setIsPreviewLoading(false);
+        }
       }
-    }, 120);
+    }, 180);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [
-    canShowLivePreview,
-    mode,
-    sourceVideo,
-    compositeImage,
-    bgSettings,
-    overlaySettings,
-    faceMaskSettings,
-  ]);
+  }, [sourceVideo, compositeImage, faceSwapSettings, promptRecipe, activeClip]);
 
-  async function handleIncomingVideo(files: FileList | File[] | null) {
+  const conn = getPluginConnectionInfo(activePlugin);
+  const engineReady = isPluginReadyForComposite(activePlugin, "face-swap");
+  const health = getHealthStatus(activePlugin);
+  const multiplier = sourceVideo
+    ? Math.max(1, Math.min(3, Math.ceil(sourceVideo.durationSec / 8)))
+    : 1;
+  const estimatedCost = calculateRunCost(activePlugin, multiplier, null);
+
+  async function handleSelectVideo(files: FileList | null) {
     if (!files || files.length === 0) return;
-    setIsLoadingVideo(true);
     try {
       const processed = await processUploadedVideoFile(files[0]);
-      if (sourceVideo) {
-        URL.revokeObjectURL(sourceVideo.previewUrl);
-      }
       onChangeSourceVideo(processed);
-      // Update overlay endSec default to match new source video duration
-      onChangeOverlaySettings({
-        ...overlaySettings,
-        startSec: 0,
-        endSec: Math.max(1, Math.ceil(processed.durationSec)),
-      });
+      onSelectClip("");
       onNotify(
-        `원본 영상(${processed.fileName}, ${formatDurationKo(processed.durationSec)})을 불러왔습니다.`
+        `원본 영상 로드 완료 (${processed.width}×${processed.height} · ${formatDurationKo(processed.durationSec)})`
       );
     } catch (err) {
       onNotify(
         err instanceof Error
           ? err.message
-          : "원본 영상을 불러오는 중 오류가 발생했습니다."
+          : "영상 파일을 처리하지 못했습니다."
       );
-    } finally {
-      setIsLoadingVideo(false);
     }
   }
 
-  async function handleIncomingImage(files: FileList | File[] | null) {
+  async function handleSelectFaceImage(files: FileList | null) {
     if (!files || files.length === 0) return;
-    const { added, skippedInvalid } = await processUploadedImageFiles(
-      [files[0]],
-      0
-    );
-    if (added.length > 0) {
-      if (compositeImage) {
-        URL.revokeObjectURL(compositeImage.previewUrl);
+    try {
+      const { added, skippedInvalid } = await processUploadedImageFiles(files, 0);
+      if (skippedInvalid > 0 && added.length === 0) {
+        onNotify("지원하지 않는 이미지 형식이거나 손상된 파일입니다. JPG·PNG·WebP 사진을 선택해 주세요.");
       }
-      onChangeCompositeImage(added[0]);
-    } else if (skippedInvalid > 0) {
-      onNotify("이미지 파일(JPG, PNG, WebP)만 업로드할 수 있습니다.");
+      if (added.length > 0) {
+        onChangeCompositeImage(added[0]);
+        onSelectClip("");
+        onNotify(`합성할 인물 사진 적용 완료: ${added[0].fileName}`);
+      }
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : "인물 사진 파일을 처리하지 못했습니다."
+      );
     }
   }
 
-  function triggerComposite() {
+  function handleRunFaceSwap() {
     if (!sourceVideo) {
-      onNotify("먼저 합성의 기준이 될 원본 영상을 업로드해 주세요.");
+      onNotify("먼저 원본 영상을 업로드해 주세요.");
       return;
     }
-    if (
-      (mode === "background-replace" || mode === "image-overlay") &&
-      !compositeImage
-    ) {
-      onNotify(
-        mode === "background-replace"
-          ? "교체할 배경 이미지를 업로드해 주세요."
-          : "영상에 덧씌울 오버레이 이미지를 업로드해 주세요."
-      );
+    if (!compositeImage) {
+      onNotify("합성할 인물(얼굴) 사진을 업로드해 주세요.");
       return;
     }
-    if (mode === "ai-style-fusion" && !styleSettings.prompt.trim()) {
-      onNotify("AI 스타일·장면 재합성 프롬프트를 입력해 주세요.");
-      return;
-    }
-
     onRequestComposite({
-      mode,
+      mode: "face-swap",
       sourceVideo,
       compositeImage,
-      bgSettings,
-      overlaySettings,
-      faceMaskSettings,
-      styleSettings,
+      faceSwapSettings,
+      promptRecipe,
       multiplier,
     });
   }
-
-  const maxVidSec = Math.max(1, Math.ceil(sourceVideo?.durationSec || 30));
 
   return (
     <div className="space-y-6">
       {/* Page Heading */}
       <header className="border-b border-white/[0.08] pb-5">
-        <h1 className="font-display text-2xl font-semibold tracking-tight text-zinc-100">
-          AI 영상 합성
-        </h1>
-        <p className="mt-1 text-sm text-zinc-400">
-          원본 영상과 합성할 이미지를 업로드해 AI 배경 교체, 인물 앞·뒤 이미지 오버레이, AI 스타일 재합성을 수행하고 원본과 나란히 비교·다운로드합니다.
+        <div className="flex flex-wrap items-center gap-2">
+          <h1 className="font-display text-2xl font-semibold tracking-tight text-zinc-100">
+            AI 영상 얼굴 합성
+          </h1>
+          <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+            Face Swap 전용
+          </span>
+        </div>
+        <p className="mt-1.5 text-sm text-zinc-400">
+          원본 영상에 등장하는 인물의 얼굴을 첨부한 사진의 얼굴로 실시간 468포인트 랜드마크 추적·메쉬 워핑 합성합니다.
         </p>
       </header>
 
-      {/* Active Engine Bar */}
+      {/* Engine Connection Banner */}
       <section
-        aria-label="선택된 AI 영상 합성 엔진"
-        className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-white/[0.08] bg-[#121216] px-5 py-4"
+        aria-label="선택된 합성 엔진 상태"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/[0.08] bg-[#121216] px-5 py-3.5"
       >
-        <div className="min-w-0">
-          <div className="text-xs text-zinc-400">
-            현재 자동 적용된 합성 엔진
-          </div>
-          <div className="mt-1 flex flex-wrap items-center gap-2 text-sm">
-            <span className="font-semibold text-zinc-100">
-              {activePlugin.name}
-            </span>
-            <span className="text-zinc-600">·</span>
-            <span
-              className={`text-xs font-medium ${
-                conn.kind === "free-local-ai" ||
-                conn.kind === "free-hf" ||
-                conn.kind === "external-api"
-                  ? "text-emerald-400"
-                  : conn.kind === "gemini-real"
-                  ? "text-sky-400"
-                  : "text-rose-400"
-              }`}
-            >
-              {conn.labelKo}
-            </span>
-            <span className="text-zinc-600">·</span>
-            <span className="text-xs font-mono-tabular text-zinc-300">
-              잔여 {remainingTokens.toLocaleString()} /{" "}
-              {activePlugin.quotaLimit.toLocaleString()} 토큰
-            </span>
-            <span className="text-zinc-600">·</span>
-            <span
-              className={`text-xs font-medium ${
-                health.status === "exhausted"
-                  ? "text-rose-400"
-                  : health.status === "warning"
-                  ? "text-amber-400"
-                  : health.status === "disabled"
-                  ? "text-zinc-500"
-                  : "text-emerald-400"
-              }`}
-            >
-              {health.labelKo}
-            </span>
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={onGoToEngineSelect}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#18181D] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#22222A] hover:text-zinc-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          엔진 변경
-        </button>
-      </section>
-
-      {/* Engine Compatibility Auto-Switch Notice */}
-      {!isEngineCompatible && (
-        <section
-          role="alert"
-          className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-500/35 bg-amber-500/[0.06] px-5 py-3.5"
-        >
-          <div className="flex min-w-0 items-start gap-3">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <p className="text-xs leading-relaxed text-zinc-200">
-              현재 선택된 <strong>{activePlugin.name}</strong>은(는){" "}
-              <strong>{activeTab.label}</strong> 모드에 직접 연결되어 있지 않습니다.
-              합성 시작 버튼을 누르거나 오른쪽 버튼을 클릭하면 최적의 무료 AI 합성 엔진으로 자동 연결됩니다.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onAutoConnectCompositeEngine(mode)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 hover:bg-amber-400 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            무료 AI 합성 엔진 자동 연결
-            <ArrowRight className="h-3.5 w-3.5" />
-          </button>
-        </section>
-      )}
-
-      {/* Composite Mode Segmented Selector */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          role="tablist"
-          aria-label="AI 영상 합성 모드 선택"
-          className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#121216] p-1"
-        >
-          {MODE_TABS.map((tab) => {
-            const active = tab.id === mode;
-            return (
-              <button
-                key={tab.id}
-                role="tab"
-                type="button"
-                aria-selected={active}
-                disabled={isCompositing}
-                onClick={() => onChangeMode(tab.id)}
-                className={`rounded-lg px-4 py-2 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
-                  active
-                    ? "bg-amber-500 text-zinc-950 font-semibold"
-                    : "text-zinc-300 hover:bg-white/[0.04] hover:text-zinc-100"
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-
-        <p className="text-xs text-zinc-400">{activeTab.desc}</p>
-      </div>
-
-      {/* Main 2-Column Studio Grid */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
-        {/* Left Column: Dual Uploaders + Mode Controls + CTA */}
-        <section className="space-y-5 rounded-xl border border-white/[0.08] bg-[#121216] p-5">
-          {/* Dual Upload Row (Single Video Uploader when in Face Track Mask mode) */}
-          <div
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <span className="font-medium text-zinc-200">{activePlugin.name}</span>
+          <span className="rounded-md bg-white/[0.06] px-2 py-0.5 text-[11px] text-zinc-300">
+            {conn.shortTagKo}
+          </span>
+          <span className="text-zinc-700">·</span>
+          <span
             className={
-              mode === "face-track-mask"
-                ? "grid grid-cols-1 gap-4"
-                : "grid grid-cols-1 gap-4 sm:grid-cols-2"
+              health.status === "exhausted" || health.status === "disabled"
+                ? "font-medium text-rose-400"
+                : health.status === "warning"
+                  ? "font-medium text-amber-400"
+                  : "font-medium text-emerald-400"
             }
           >
-            {/* 1. Source Video Uploader */}
-            <div>
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-xs font-semibold text-zinc-100">
-                  1. 원본 영상 업로드
-                </h2>
-                {sourceVideo && (
+            {health.labelKo}
+          </span>
+          <span className="text-zinc-700">·</span>
+          <span className="text-zinc-400">
+            예상 소모:{" "}
+            <strong className="font-mono-tabular text-zinc-200">
+              {estimatedCost.toLocaleString()}
+            </strong>{" "}
+            토큰 (온디바이스 무료 처리)
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {!engineReady && (
+            <button
+              type="button"
+              onClick={onAutoConnectCompositeEngine}
+              className="rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-400 cursor-pointer"
+            >
+              무료 AI 얼굴 합성 엔진 연결
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onGoToEngineSelect}
+            className="rounded-lg border border-white/[0.12] px-3 py-1.5 text-xs text-zinc-300 transition hover:bg-white/[0.05] cursor-pointer"
+          >
+            엔진 설정
+          </button>
+        </div>
+      </section>
+
+      {/* Main 2-Column Workspace */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left Column: Uploads + Settings + Action */}
+        <div className="space-y-5 lg:col-span-5">
+          {/* 1. Source Video Upload */}
+          <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <Film className="h-4 w-4 text-amber-400" />
+                1. 원본 영상 업로드
+              </h2>
+              {sourceVideo && (
+                <button
+                  type="button"
+                  disabled={isCompositing}
+                  onClick={() => {
+                    onChangeSourceVideo(null);
+                    onSelectClip("");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  제거
+                </button>
+              )}
+            </div>
+
+            <input
+              ref={videoInputRef}
+              type="file"
+              accept="video/mp4,video/webm,video/quicktime,video/*"
+              className="hidden"
+              onChange={(e) => {
+                void handleSelectVideo(e.target.files);
+                e.target.value = "";
+              }}
+            />
+
+            {!sourceVideo ? (
+              <div
+                onClick={() => !isCompositing && videoInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingVideo(true);
+                }}
+                onDragLeave={() => setIsDraggingVideo(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingVideo(false);
+                  if (!isCompositing) {
+                    void handleSelectVideo(e.dataTransfer.files);
+                  }
+                }}
+                className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center transition cursor-pointer ${
+                  isDraggingVideo
+                    ? "border-amber-400 bg-amber-500/10"
+                    : "border-white/[0.14] bg-[#09090B]/60 hover:border-white/[0.28]"
+                }`}
+              >
+                <Upload className="h-7 w-7 text-zinc-400" />
+                <p className="mt-2.5 text-xs font-medium text-zinc-200">
+                  얼굴을 바꿀 원본 영상을 드래그하거나 클릭해서 선택
+                </p>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  MP4 · WebM · MOV (최대 45초 처리, 원본 오디오 유지)
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="relative overflow-hidden rounded-lg border border-white/[0.1] bg-black">
+                  <video
+                    src={sourceVideo.previewUrl}
+                    controls
+                    playsInline
+                    muted
+                    className="max-h-48 w-full object-contain"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span className="truncate max-w-[200px] font-medium text-zinc-200">
+                    {sourceVideo.fileName}
+                  </span>
+                  <span className="font-mono-tabular">
+                    {sourceVideo.width}×{sourceVideo.height} ·{" "}
+                    {formatDurationKo(sourceVideo.durationSec)} ·{" "}
+                    {formatFileSize(sourceVideo.sizeBytes)}
+                  </span>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 2. Target Face Photo Upload */}
+          <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <UserRound className="h-4 w-4 text-sky-400" />
+                2. 합성할 인물(얼굴) 사진 첨부
+              </h2>
+              {compositeImage && (
+                <button
+                  type="button"
+                  disabled={isCompositing}
+                  onClick={() => {
+                    onChangeCompositeImage(null);
+                    onSelectClip("");
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  제거
+                </button>
+              )}
+            </div>
+
+            <input
+              ref={imageInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              className="hidden"
+              onChange={(e) => {
+                void handleSelectFaceImage(e.target.files);
+                e.target.value = "";
+              }}
+            />
+
+            {!compositeImage ? (
+              <div
+                onClick={() => !isCompositing && imageInputRef.current?.click()}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDraggingImage(true);
+                }}
+                onDragLeave={() => setIsDraggingImage(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setIsDraggingImage(false);
+                  if (!isCompositing) {
+                    void handleSelectFaceImage(e.dataTransfer.files);
+                  }
+                }}
+                className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-7 text-center transition cursor-pointer ${
+                  isDraggingImage
+                    ? "border-sky-400 bg-sky-500/10"
+                    : "border-white/[0.14] bg-[#09090B]/60 hover:border-white/[0.28]"
+                }`}
+              >
+                <ImagePlus className="h-7 w-7 text-zinc-400" />
+                <p className="mt-2.5 text-xs font-medium text-zinc-200">
+                  영상에 합성할 인물 사진을 드래그하거나 클릭해서 첨부
+                </p>
+                <p className="mt-1 text-[11px] text-zinc-500">
+                  정면에 가깝고 얼굴이 선명한 JPG · PNG · WebP 사진 권장
+                </p>
+              </div>
+            ) : (
+              <div className="flex items-center gap-3.5 rounded-lg border border-white/[0.1] bg-[#09090B] p-3">
+                <img
+                  src={compositeImage.previewUrl}
+                  alt={compositeImage.fileName}
+                  className="h-20 w-20 shrink-0 rounded-lg border border-white/[0.1] object-cover"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="truncate text-xs font-medium text-zinc-100">
+                    {compositeImage.fileName}
+                  </p>
+                  <p className="font-mono-tabular text-[11px] text-zinc-400">
+                    {compositeImage.width}×{compositeImage.height} ·{" "}
+                    {formatFileSize(compositeImage.sizeBytes)}
+                  </p>
                   <button
                     type="button"
                     disabled={isCompositing}
-                    onClick={() => {
-                      URL.revokeObjectURL(sourceVideo.previewUrl);
-                      onChangeSourceVideo(null);
-                    }}
-                    className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-rose-400 cursor-pointer"
+                    onClick={() => imageInputRef.current?.click()}
+                    className="mt-1 text-[11px] font-medium text-sky-400 hover:text-sky-300 disabled:opacity-50 cursor-pointer"
                   >
-                    <X className="h-3 w-3" />
-                    제거
+                    다른 인물 사진으로 교체
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 3. Split Prompt Section: A) Lighting/Color Style + B) Clothes/Background Scene Edit */}
+          <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-5">
+            {/* 3-A: Lighting / Color / Mood Prompt */}
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                  <Sparkles className="h-4 w-4 text-amber-400" />
+                  3-A. 조명 · 색감 · 분위기 프롬프트
+                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                    미리보기 즉시 반영
+                  </span>
+                </h2>
+                {faceSwapSettings.prompt.trim() && (
+                  <button
+                    type="button"
+                    disabled={isCompositing}
+                    onClick={() =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        prompt: "",
+                      })
+                    }
+                    className="text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    지우기
                   </button>
                 )}
               </div>
+              <p className="text-[11px] text-zinc-400">
+                조명, 색감, 흑백·빈티지, 밝기·대비, 부드러운 글로우, 비네팅 등 영상 톤 보정
+              </p>
 
-              <input
-                ref={videoInputRef}
-                type="file"
-                accept="video/*"
-                className="hidden"
-                onChange={(e) => {
-                  void handleIncomingVideo(e.target.files);
-                  e.target.value = "";
-                }}
+              <textarea
+                rows={2}
+                disabled={isCompositing}
+                value={faceSwapSettings.prompt}
+                onChange={(e) =>
+                  onChangeFaceSwapSettings({
+                    ...faceSwapSettings,
+                    prompt: e.target.value,
+                  })
+                }
+                placeholder="예: 따뜻한 골든아워 시네마틱 조명과 화사한 피부톤 (비워두면 원본 색감 유지)"
+                className="w-full resize-none rounded-lg border border-white/[0.12] bg-[#09090B] px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:border-amber-500 focus:outline-none disabled:opacity-50"
               />
 
-              {sourceVideo ? (
-                <div className="mt-2 overflow-hidden rounded-lg border border-white/[0.1] bg-[#09090B]">
-                  <div className="relative aspect-video w-full bg-black">
-                    <img
-                      src={sourceVideo.keyframeDataUrl}
-                      alt={`원본 영상 미리보기 - ${sourceVideo.fileName}`}
-                      referrerPolicy="no-referrer"
-                      className="h-full w-full object-cover"
-                    />
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() => videoInputRef.current?.click()}
-                      className="absolute right-2 bottom-2 rounded-md bg-black/75 px-2 py-1 text-[11px] text-zinc-200 hover:bg-amber-500 hover:text-zinc-950 transition-colors cursor-pointer"
-                    >
-                      영상 교체
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
-                    <span className="truncate text-zinc-200">
-                      {sourceVideo.fileName}
-                    </span>
-                    <span className="shrink-0 font-mono-tabular text-zinc-400">
-                      {formatDurationKo(sourceVideo.durationSec)} ·{" "}
-                      {formatFileSize(sourceVideo.sizeBytes)}
-                    </span>
-                  </div>
-                </div>
-              ) : (
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => !isCompositing && videoInputRef.current?.click()}
-                  onKeyDown={(e) => {
-                    if (
-                      (e.key === "Enter" || e.key === " ") &&
-                      !isCompositing
-                    ) {
-                      e.preventDefault();
-                      videoInputRef.current?.click();
+              <div className="flex flex-wrap gap-1.5">
+                {STYLE_PROMPT_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={isCompositing}
+                    onClick={() =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        prompt: preset,
+                      })
                     }
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    if (!isCompositing) setIsDraggingVideo(true);
-                  }}
-                  onDragLeave={() => setIsDraggingVideo(false)}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    setIsDraggingVideo(false);
-                    if (!isCompositing) {
-                      void handleIncomingVideo(e.dataTransfer.files);
-                    }
-                  }}
-                  className={`mt-2 flex aspect-video flex-col items-center justify-center rounded-lg border border-dashed px-3 text-center transition-colors cursor-pointer ${
-                    isDraggingVideo
-                      ? "border-amber-500 bg-amber-500/10"
-                      : "border-white/[0.14] bg-[#09090B] hover:border-amber-500/60 hover:bg-[#14141A]"
-                  }`}
-                >
-                  {isLoadingVideo ? (
-                    <Loader2 className="h-5 w-5 animate-spin text-amber-400" />
+                    className="rounded-full border border-white/[0.1] bg-[#09090B] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              {faceSwapSettings.prompt.trim() && (
+                <div className="flex items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/[0.06] px-3 py-2 text-[11px] text-amber-200">
+                  {isInterpretingPrompt ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                      <span>Gemini AI가 조명·색감 스타일을 분석 중...</span>
+                    </>
                   ) : (
-                    <Upload className="h-5 w-5 text-amber-400" />
+                    <>
+                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      <span>
+                        적용 스타일: <strong>{promptRecipe.summaryKo}</strong>
+                      </span>
+                    </>
                   )}
-                  <div className="mt-2 text-xs font-medium text-zinc-200">
-                    원본 영상 선택 또는 드래그
-                  </div>
-                  <div className="mt-1 text-[11px] text-zinc-500">
-                    MP4 · WebM · MOV (최대 60MB)
-                  </div>
                 </div>
               )}
             </div>
 
-            {/* 2. Composite Image Uploader (Hidden in Face Track Mask mode where preset gallery is used) */}
-            {mode !== "face-track-mask" && (
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="font-display text-xs font-semibold text-zinc-100">
-                    {activeTab.imageLabel}
-                  </h2>
-                  {compositeImage && (
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() => {
-                        URL.revokeObjectURL(compositeImage.previewUrl);
-                        onChangeCompositeImage(null);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-rose-400 cursor-pointer"
-                    >
-                      <X className="h-3 w-3" />
-                      제거
-                    </button>
-                  )}
-                </div>
+            <div className="border-t border-white/[0.08]" />
 
-                <input
-                  ref={imageInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(e) => {
-                    void handleIncomingImage(e.target.files);
-                    e.target.value = "";
-                  }}
-                />
-
-                {compositeImage ? (
-                  <div className="mt-2 overflow-hidden rounded-lg border border-white/[0.1] bg-[#09090B]">
-                    <div className="relative aspect-video w-full bg-zinc-950">
-                      <img
-                        src={compositeImage.previewUrl}
-                        alt={`합성 이미지 미리보기 - ${compositeImage.fileName}`}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-contain"
-                      />
-                      <button
-                        type="button"
-                        disabled={isCompositing}
-                        onClick={() => imageInputRef.current?.click()}
-                        className="absolute right-2 bottom-2 rounded-md bg-black/75 px-2 py-1 text-[11px] text-zinc-200 hover:bg-amber-500 hover:text-zinc-950 transition-colors cursor-pointer"
-                      >
-                        이미지 교체
-                      </button>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-[11px]">
-                      <span className="truncate text-zinc-200">
-                        {compositeImage.fileName}
-                      </span>
-                      <span className="shrink-0 font-mono-tabular text-zinc-400">
-                        {compositeImage.width}×{compositeImage.height} ·{" "}
-                        {formatFileSize(compositeImage.sizeBytes)}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <div
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => !isCompositing && imageInputRef.current?.click()}
-                    onKeyDown={(e) => {
-                      if (
-                        (e.key === "Enter" || e.key === " ") &&
-                        !isCompositing
-                      ) {
-                        e.preventDefault();
-                        imageInputRef.current?.click();
-                      }
-                    }}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (!isCompositing) setIsDraggingImage(true);
-                    }}
-                    onDragLeave={() => setIsDraggingImage(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setIsDraggingImage(false);
-                      if (!isCompositing) {
-                        void handleIncomingImage(e.dataTransfer.files);
-                      }
-                    }}
-                    className={`mt-2 flex aspect-video flex-col items-center justify-center rounded-lg border border-dashed px-3 text-center transition-colors cursor-pointer ${
-                      isDraggingImage
-                        ? "border-amber-500 bg-amber-500/10"
-                        : "border-white/[0.14] bg-[#09090B] hover:border-amber-500/60 hover:bg-[#14141A]"
-                    }`}
-                  >
-                    <ImagePlus className="h-5 w-5 text-amber-400" />
-                    <div className="mt-2 text-xs font-medium text-zinc-200">
-                      합성 이미지 선택 또는 드래그
-                    </div>
-                    <div className="mt-1 text-[11px] text-zinc-500">
-                      {activeTab.imageHint}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* 2. Illustrated Face Mask Preset Gallery (Face Track Mask mode only) */}
-          {mode === "face-track-mask" && (
-            <div className="border-t border-white/[0.08] pt-5">
+            {/* 3-B: Clothes / Background / Scene Edit Prompt (AI V2V + RTX Face Re-lock) */}
+            <div className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <h2 className="font-display text-sm font-semibold text-zinc-100">
-                  2. 일러스트 마스크 · 스티커 선택
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                  <Film className="h-4 w-4 text-sky-400" />
+                  3-B. 옷 · 배경 · 장면 변경 프롬프트
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                    AI V2V + 얼굴 재고정
+                  </span>
                 </h2>
-                <span className="text-[11px] text-zinc-400">
-                  선택 즉시 얼굴 위치·각도 자동 추적 적용
-                </span>
-              </div>
-              <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {FACE_MASK_PRESETS.map((preset) => {
-                  const selected = faceMaskSettings.presetId === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          presetId: preset.id,
-                          scalePct: preset.defaultScalePct,
-                          offsetYPct: preset.defaultOffsetYPct,
-                        })
-                      }
-                      className={`flex flex-col items-center rounded-lg border p-2.5 text-center transition-colors cursor-pointer disabled:opacity-50 ${
-                        selected
-                          ? "border-amber-500 bg-amber-500/10 text-zinc-100"
-                          : "border-white/[0.08] bg-[#09090B] text-zinc-300 hover:border-white/[0.2] hover:bg-[#16161C]"
-                      }`}
-                    >
-                      <div className="flex h-12 w-12 items-center justify-center">
-                        <img
-                          src={preset.svgDataUrl}
-                          alt={preset.nameKo}
-                          referrerPolicy="no-referrer"
-                          className="max-h-12 max-w-12 object-contain"
-                        />
-                      </div>
-                      <span className="mt-1.5 text-xs font-medium whitespace-nowrap">
-                        {preset.nameKo}
-                      </span>
-                      <span className="text-[10px] text-zinc-500 whitespace-nowrap">
-                        {preset.categoryKo}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* 3. Mode-Specific Fine Controls */}
-          <div className="border-t border-white/[0.08] pt-5">
-            <h2 className="font-display text-sm font-semibold text-zinc-100">
-              3. {activeTab.label} 세부 설정
-            </h2>
-
-            {mode === "background-replace" && (
-              <div className="mt-4 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-zinc-400">배경 채우기 방식</span>
-                  <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#09090B] p-1">
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeBgSettings({ ...bgSettings, fitMode: "cover" })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
-                        bgSettings.fitMode === "cover"
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      화면 꽉 채우기
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeBgSettings({ ...bgSettings, fitMode: "contain" })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium cursor-pointer ${
-                        bgSettings.fitMode === "contain"
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      배경 비율 유지
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>인물 경계 부드러움 (Feather)</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {bgSettings.edgeFeatherPx}px
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={12}
-                      step={1}
-                      disabled={isCompositing}
-                      value={bgSettings.edgeFeatherPx}
-                      onChange={(e) =>
-                        onChangeBgSettings({
-                          ...bgSettings,
-                          edgeFeatherPx: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>배경 심도 블러</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {bgSettings.backgroundBlurPx}px
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={18}
-                      step={1}
-                      disabled={isCompositing}
-                      value={bgSettings.backgroundBlurPx}
-                      onChange={(e) =>
-                        onChangeBgSettings({
-                          ...bgSettings,
-                          backgroundBlurPx: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>주변광 색감 매칭</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {bgSettings.colorMatchPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={5}
-                      disabled={isCompositing}
-                      value={bgSettings.colorMatchPct}
-                      onChange={(e) =>
-                        onChangeBgSettings({
-                          ...bgSettings,
-                          colorMatchPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>AI 인물 분리 민감도</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {Math.round(bgSettings.maskThreshold * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.25}
-                      max={0.75}
-                      step={0.05}
-                      disabled={isCompositing}
-                      value={bgSettings.maskThreshold}
-                      onChange={(e) =>
-                        onChangeBgSettings({
-                          ...bgSettings,
-                          maskThreshold: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {mode === "image-overlay" && (
-              <div className="mt-4 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-zinc-400">합성 레이어 위치</span>
-                  <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#09090B] p-1">
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          layerOrder: "in-front",
-                        })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                        overlaySettings.layerOrder === "in-front"
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      영상 앞 배치
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          layerOrder: "behind-subject",
-                        })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                        overlaySettings.layerOrder === "behind-subject"
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      인물 뒤 배치 (AI 매팅)
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3.5">
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>가로 위치 (X)</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {overlaySettings.xPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      disabled={isCompositing}
-                      value={overlaySettings.xPct}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          xPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>세로 위치 (Y)</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {overlaySettings.yPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      disabled={isCompositing}
-                      value={overlaySettings.yPct}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          yPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>이미지 크기</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {overlaySettings.scalePct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={10}
-                      max={150}
-                      disabled={isCompositing}
-                      value={overlaySettings.scalePct}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          scalePct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>투명도</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {overlaySettings.opacityPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={10}
-                      max={100}
-                      disabled={isCompositing}
-                      value={overlaySettings.opacityPct}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          opacityPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>회전 각도</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {overlaySettings.rotationDeg}°
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-180}
-                      max={180}
-                      disabled={isCompositing}
-                      value={overlaySettings.rotationDeg}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          rotationDeg: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <span>블렌드 모드</span>
-                    <select
-                      disabled={isCompositing}
-                      value={overlaySettings.blendMode}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          blendMode: e.target.value as OverlayBlendMode,
-                        })
-                      }
-                      className="mt-1 w-full rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 text-xs text-zinc-100 focus:border-amber-500 focus:outline-none"
-                    >
-                      {BLEND_MODES.map((bm) => (
-                        <option key={bm.id} value={bm.id}>
-                          {bm.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3.5 border-t border-white/[0.06] pt-3">
-                  <label className="block text-xs text-zinc-400">
-                    등장 시작 (초)
-                    <input
-                      type="number"
-                      min={0}
-                      max={maxVidSec}
-                      step={0.5}
-                      disabled={isCompositing}
-                      value={overlaySettings.startSec}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          startSec: Math.max(0, Number(e.target.value) || 0),
-                        })
-                      }
-                      className="mt-1 w-full rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 text-xs font-mono-tabular text-zinc-100 focus:border-amber-500 focus:outline-none"
-                    />
-                  </label>
-                  <label className="block text-xs text-zinc-400">
-                    등장 종료 (초)
-                    <input
-                      type="number"
-                      min={0.5}
-                      max={maxVidSec}
-                      step={0.5}
-                      disabled={isCompositing}
-                      value={overlaySettings.endSec}
-                      onChange={(e) =>
-                        onChangeOverlaySettings({
-                          ...overlaySettings,
-                          endSec: Math.max(0.5, Number(e.target.value) || maxVidSec),
-                        })
-                      }
-                      className="mt-1 w-full rounded-md border border-white/[0.1] bg-[#09090B] px-2.5 py-1.5 text-xs font-mono-tabular text-zinc-100 focus:border-amber-500 focus:outline-none"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {mode === "face-track-mask" && (
-              <div className="mt-4 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-zinc-400">최대 추적 얼굴 수</span>
-                  <div className="flex items-center gap-1 rounded-lg border border-white/[0.08] bg-[#09090B] p-1">
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          maxFaces: 1,
-                        })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                        faceMaskSettings.maxFaces === 1
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      주 인물 1명
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isCompositing}
-                      onClick={() =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          maxFaces: 3,
-                        })
-                      }
-                      className={`rounded-md px-3 py-1 text-xs font-medium whitespace-nowrap cursor-pointer ${
-                        faceMaskSettings.maxFaces === 3
-                          ? "bg-[#22222A] text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      최대 3명 동시 추적
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>마스크 · 스티커 크기</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {faceMaskSettings.scalePct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={60}
-                      max={180}
-                      step={2}
-                      disabled={isCompositing}
-                      value={faceMaskSettings.scalePct}
-                      onChange={(e) =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          scalePct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>세로 위치 보정</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {faceMaskSettings.offsetYPct > 0 ? "+" : ""}
-                        {faceMaskSettings.offsetYPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={-50}
-                      max={40}
-                      step={2}
-                      disabled={isCompositing}
-                      value={faceMaskSettings.offsetYPct}
-                      onChange={(e) =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          offsetYPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>투명도</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {faceMaskSettings.opacityPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={30}
-                      max={100}
-                      step={5}
-                      disabled={isCompositing}
-                      value={faceMaskSettings.opacityPct}
-                      onChange={(e) =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          opacityPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>움직임 추적 부드러움</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {faceMaskSettings.smoothingPct}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={85}
-                      step={5}
-                      disabled={isCompositing}
-                      value={faceMaskSettings.smoothingPct}
-                      onChange={(e) =>
-                        onChangeFaceMaskSettings({
-                          ...faceMaskSettings,
-                          smoothingPct: Number(e.target.value),
-                        })
-                      }
-                      className="mt-1.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {mode === "ai-style-fusion" && (
-              <div className="mt-4 space-y-4">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="composite-style-prompt"
-                      className="text-xs font-medium text-zinc-300"
-                    >
-                      합성 스타일 · 장면 연출 프롬프트
-                    </label>
-                    <span className="text-[11px] text-zinc-400">
-                      한국어 입력 시 영어 V2V 프롬프트로 자동 최적화
-                    </span>
-                  </div>
-                  <textarea
-                    id="composite-style-prompt"
-                    rows={3}
+                {faceSwapSettings.sceneEditPrompt.trim() && (
+                  <button
+                    type="button"
                     disabled={isCompositing}
-                    value={styleSettings.prompt}
-                    onChange={(e) =>
-                      onChangeStyleSettings({
-                        ...styleSettings,
-                        prompt: e.target.value,
+                    onClick={() =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        sceneEditPrompt: "",
                       })
                     }
-                    placeholder="예: 원본 영상 속 인물의 동작은 그대로 유지하면서, 업로드한 참조 이미지의 야경 조명과 시네마틱 색감으로 배경과 전체 장면을 자연스럽게 재합성한다."
-                    className="mt-1.5 w-full resize-y rounded-lg border border-white/[0.1] bg-[#09090B] px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-600 focus:border-amber-500 focus:outline-none"
-                  />
+                    className="text-[11px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    지우기
+                  </button>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                옷·배경·피사체 자체를 새로 바꿀 때 입력 (비워두면 원본 옷·배경 유지 및 초고속 얼굴 합성만 실행)
+              </p>
 
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {STYLE_PROMPT_CUES.map((cue) => (
+              <textarea
+                rows={2}
+                disabled={isCompositing}
+                value={faceSwapSettings.sceneEditPrompt}
+                onChange={(e) =>
+                  onChangeFaceSwapSettings({
+                    ...faceSwapSettings,
+                    sceneEditPrompt: e.target.value,
+                  })
+                }
+                placeholder="예: 우아한 빨간 드레스로 바꾸고 배경을 석양 해변으로 변경 (생성 버튼 클릭 시 2단계 AI 재합성 실행)"
+                className="w-full resize-none rounded-lg border border-white/[0.12] bg-[#09090B] px-3 py-2 text-xs leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:border-sky-500 focus:outline-none disabled:opacity-50"
+              />
+
+              <div className="flex flex-wrap gap-1.5">
+                {SCENE_EDIT_PROMPT_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    disabled={isCompositing}
+                    onClick={() =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        sceneEditPrompt: preset,
+                      })
+                    }
+                    className="rounded-full border border-white/[0.1] bg-[#09090B] px-2.5 py-1 text-[11px] text-zinc-300 transition hover:border-sky-500/50 hover:text-sky-200 disabled:opacity-50 cursor-pointer"
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+
+              {faceSwapSettings.sceneEditPrompt.trim() && (
+                <div className="rounded-lg border border-sky-500/25 bg-sky-500/[0.06] px-3 py-2 text-[11px] leading-relaxed text-sky-200">
+                  <strong>2단계 AI 파이프라인 활성화:</strong> 1단계 AI V2V로 옷·배경을 프롬프트대로 새로 생성한 뒤 → 2단계 RTX GPU 얼굴 합성으로 첨부 인물 얼굴을 선명하게 재고정합니다.
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* 4. Face Swap Engine & Fine-Tuning Controls */}
+          <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                <SlidersHorizontal className="h-4 w-4 text-zinc-400" />
+                4. 합성 엔진 및 옵션
+              </h2>
+              <button
+                type="button"
+                disabled={isCompositing}
+                onClick={() =>
+                  onChangeFaceSwapSettings(DEFAULT_FACE_SWAP_SETTINGS)
+                }
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-200 disabled:opacity-50 cursor-pointer"
+              >
+                <RotateCcw className="h-3 w-3" />
+                초기화
+              </button>
+            </div>
+
+            {/* Engine Mode Selector */}
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                disabled={isCompositing}
+                onClick={() =>
+                  onChangeFaceSwapSettings({
+                    ...faceSwapSettings,
+                    engineMode: "deep-gpu",
+                  })
+                }
+                className={`flex flex-col items-start rounded-lg border p-3 text-left transition cursor-pointer ${
+                  faceSwapSettings.engineMode === "deep-gpu"
+                    ? "border-amber-500/70 bg-amber-500/15 text-amber-100"
+                    : "border-white/[0.1] bg-[#09090B] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <span className="flex items-center gap-1.5 text-xs font-semibold">
+                  <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                  딥러닝 GPU (추천)
+                </span>
+                <span className="mt-1 text-[11px] leading-snug opacity-80">
+                  InsightFace + GFPGAN 신경망으로 표정·각도·피부 질감까지 자연스럽게 합성
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={isCompositing}
+                onClick={() =>
+                  onChangeFaceSwapSettings({
+                    ...faceSwapSettings,
+                    engineMode: "fast-local",
+                  })
+                }
+                className={`flex flex-col items-start rounded-lg border p-3 text-left transition cursor-pointer ${
+                  faceSwapSettings.engineMode === "fast-local"
+                    ? "border-sky-500/70 bg-sky-500/15 text-sky-100"
+                    : "border-white/[0.1] bg-[#09090B] text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                <span className="text-xs font-semibold">로컬 즉시 합성</span>
+                <span className="mt-1 text-[11px] leading-snug opacity-80">
+                  서버 대기 없이 브라우저 2D로 초고속 테스트
+                </span>
+              </button>
+            </div>
+
+            {faceSwapSettings.engineMode === "deep-gpu" ? (
+              <label className="flex items-center justify-between gap-3 rounded-lg border border-white/[0.08] bg-[#09090B] px-3.5 py-3 cursor-pointer">
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-zinc-100">
+                    HD 얼굴 복원 & 피부 질감 보정 (GFPGAN)
+                  </p>
+                  <p className="text-[11px] text-zinc-400">
+                    합성된 얼굴의 해상도와 모공·조명 디테일을 선명하게 복원합니다.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  disabled={isCompositing}
+                  checked={faceSwapSettings.enableFaceEnhancer}
+                  onChange={(e) =>
+                    onChangeFaceSwapSettings({
+                      ...faceSwapSettings,
+                      enableFaceEnhancer: e.target.checked,
+                    })
+                  }
+                  className="h-4 w-4 accent-amber-500"
+                />
+              </label>
+            ) : (
+              <>
+                {/* Max Faces */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">합성 대상 얼굴 수</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    {([1, 3] as const).map((count) => (
                       <button
-                        key={cue}
+                        key={count}
                         type="button"
                         disabled={isCompositing}
                         onClick={() =>
-                          onChangeStyleSettings({
-                            ...styleSettings,
-                            prompt: cue,
+                          onChangeFaceSwapSettings({
+                            ...faceSwapSettings,
+                            maxFaces: count,
                           })
                         }
-                        className="rounded-md border border-white/[0.08] bg-[#18181D] px-2.5 py-1 text-[11px] text-zinc-300 hover:border-amber-500/50 hover:text-zinc-100 transition-colors cursor-pointer text-left"
+                        className={`rounded-lg border px-3 py-1.5 text-xs font-medium transition cursor-pointer ${
+                          faceSwapSettings.maxFaces === count
+                            ? "border-amber-500/60 bg-amber-500/15 text-amber-200"
+                            : "border-white/[0.1] bg-[#09090B] text-zinc-400 hover:text-zinc-200"
+                        }`}
                       >
-                        + {cue}
+                        {count === 1 ? "대표 인물 1명" : "최대 3명 동시"}
                       </button>
                     ))}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div>
-                    <div className="mb-1.5 text-xs text-zinc-400">출력 길이</div>
-                    <div className="grid grid-cols-3 gap-1 rounded-lg border border-white/[0.08] bg-[#09090B] p-1">
-                      {([2, 4, 6] as const).map((sec) => (
-                        <button
-                          key={sec}
-                          type="button"
-                          disabled={isCompositing}
-                          onClick={() =>
-                            onChangeStyleSettings({
-                              ...styleSettings,
-                              durationSec: sec,
-                            })
-                          }
-                          className={`rounded-md py-1.5 text-xs font-mono-tabular font-medium cursor-pointer ${
-                            styleSettings.durationSec === sec
-                              ? "bg-[#22222A] text-zinc-100"
-                              : "text-zinc-400 hover:text-zinc-200"
-                          }`}
-                        >
-                          {sec}초
-                        </button>
-                      ))}
-                    </div>
+                {/* Blend Opacity */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">얼굴 합성 강도 (불투명도)</span>
+                    <span className="font-mono-tabular text-zinc-400">
+                      {faceSwapSettings.blendOpacityPct}%
+                    </span>
                   </div>
-
-                  <label className="block text-xs text-zinc-400">
-                    <div className="flex justify-between">
-                      <span>참조 스타일 반영 강도</span>
-                      <span className="font-mono-tabular text-zinc-200">
-                        {Math.round(styleSettings.fusionStrength * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.2}
-                      max={0.9}
-                      step={0.05}
-                      disabled={isCompositing}
-                      value={styleSettings.fusionStrength}
-                      onChange={(e) =>
-                        onChangeStyleSettings({
-                          ...styleSettings,
-                          fusionStrength: Number(e.target.value),
-                        })
-                      }
-                      className="mt-2.5 w-full accent-amber-500 cursor-pointer"
-                    />
-                  </label>
+                  <input
+                    type="range"
+                    min={50}
+                    max={100}
+                    step={1}
+                    disabled={isCompositing}
+                    value={faceSwapSettings.blendOpacityPct}
+                    onChange={(e) =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        blendOpacityPct: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-amber-500"
+                  />
                 </div>
-              </div>
-            )}
-          </div>
 
-          {/* 4. Primary Composite CTA */}
-          <div className="border-t border-white/[0.08] pt-5">
-            {isCompositing ? (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled
-                  className="inline-flex flex-1 items-center justify-center gap-2 rounded-lg bg-amber-500/75 px-5 py-3 text-sm font-semibold text-zinc-950 cursor-wait"
-                >
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  AI 영상 합성 중 ({progress?.percent ?? 0}% ·{" "}
-                  {elapsedSec.toFixed(0)}초)
-                </button>
-                <button
-                  type="button"
-                  onClick={onCancelComposite}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.14] bg-[#18181D] px-4 py-3 text-xs font-medium text-zinc-200 hover:border-rose-500/40 hover:text-rose-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Square className="h-3.5 w-3.5" />
-                  취소
-                </button>
-              </div>
+                {/* Color Match */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">피부톤 · 조명 자동 맞춤</span>
+                    <span className="font-mono-tabular text-zinc-400">
+                      {faceSwapSettings.colorMatchPct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    disabled={isCompositing}
+                    value={faceSwapSettings.colorMatchPct}
+                    onChange={(e) =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        colorMatchPct: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                </div>
+
+                {/* Edge Feather */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">얼굴 경계 부드러움 (페더링)</span>
+                    <span className="font-mono-tabular text-zinc-400">
+                      {faceSwapSettings.edgeFeatherPx}px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={2}
+                    max={24}
+                    step={1}
+                    disabled={isCompositing}
+                    value={faceSwapSettings.edgeFeatherPx}
+                    onChange={(e) =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        edgeFeatherPx: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                </div>
+
+                {/* Tracking Smoothing */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-300">프레임 추적 떨림 방지</span>
+                    <span className="font-mono-tabular text-zinc-400">
+                      {faceSwapSettings.smoothingPct}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={85}
+                    step={5}
+                    disabled={isCompositing}
+                    value={faceSwapSettings.smoothingPct}
+                    onChange={(e) =>
+                      onChangeFaceSwapSettings({
+                        ...faceSwapSettings,
+                        smoothingPct: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-amber-500"
+                  />
+                </div>
+              </>
+            )}
+          </section>
+
+          {/* Execute / Cancel Button */}
+          <div className="flex items-center gap-2.5">
+            {!isCompositing ? (
+              <button
+                type="button"
+                disabled={!sourceVideo || !compositeImage}
+                onClick={handleRunFaceSwap}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-amber-500 px-5 py-3.5 text-sm font-semibold text-zinc-950 shadow-lg shadow-amber-500/10 transition hover:bg-amber-400 disabled:cursor-not-allowed disabled:opacity-40 cursor-pointer"
+              >
+                <Play className="h-4 w-4 fill-current" />
+                AI 얼굴 합성 영상 생성
+              </button>
             ) : (
               <button
                 type="button"
-                onClick={triggerComposite}
-                className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-amber-500 px-5 py-3 text-sm font-semibold text-zinc-950 hover:bg-amber-400 active:scale-[0.99] transition-all cursor-pointer"
+                onClick={onCancelComposite}
+                className="flex flex-1 items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/15 px-5 py-3.5 text-sm font-semibold text-rose-200 transition hover:bg-rose-500/25 cursor-pointer"
               >
-                <Layers className="h-4 w-4" />
-                AI 영상 합성 시작
-                <span className="font-mono-tabular text-xs font-semibold text-zinc-900/80">
-                  (예상 {estimatedCost.toLocaleString()} 토큰)
-                </span>
+                <Square className="h-4 w-4 fill-current" />
+                합성 중지 ({elapsedSec.toFixed(1)}초)
               </button>
             )}
           </div>
-        </section>
+        </div>
 
-        {/* Right Column: Live Composite Preview / Comparison Player + History */}
-        <section className="flex flex-col gap-5">
-          <div className="rounded-xl border border-white/[0.08] bg-[#121216] p-5">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-display text-sm font-semibold text-zinc-100">
-                {activeClip && !isCompositing
-                  ? "원본 vs AI 합성 결과 비교"
-                  : "실시간 합성 미리보기 및 결과 모니터"}
+        {/* Right Column: Preview / Progress / Result Comparison */}
+        <div className="space-y-5 lg:col-span-7">
+          <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-zinc-100">
+                {activeClip
+                  ? "합성 완료 영상 비교 및 다운로드"
+                  : "실시간 얼굴 합성 미리보기 (첫 프레임)"}
               </h2>
-              {activeClip &&
-                !isCompositing &&
-                sourceVideo &&
-                (mode === "face-track-mask" ||
-                  (compositeImage && mode !== "ai-style-fusion")) && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectClip("")}
-                    className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer whitespace-nowrap"
-                  >
-                    실시간 설정 미리보기 보기
-                  </button>
-                )}
-            </div>
-
-            <div className="mt-4">
-              {isCompositing ? (
-                <div className="flex aspect-video w-full flex-col items-center justify-center rounded-lg border border-white/[0.08] bg-[#09090B] px-6 text-center">
-                  <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
-                  <div className="mt-4 text-sm font-semibold text-zinc-100">
-                    {progress?.stageLabel || "AI 영상 합성을 진행 중입니다..."}
-                  </div>
-                  <div className="mt-1.5 flex items-center gap-2 text-xs font-mono-tabular text-zinc-400">
-                    <span>{activePlugin.name}</span>
-                    <span className="text-zinc-600">·</span>
-                    <span>경과 {elapsedSec.toFixed(1)}초</span>
-                  </div>
-                  {typeof progress?.percent === "number" && (
-                    <div className="mt-4 w-full max-w-sm">
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                        <div
-                          className="h-full bg-amber-500 transition-all duration-200"
-                          style={{ width: `${Math.min(100, Math.max(4, progress.percent))}%` }}
-                        />
-                      </div>
-                      <div className="mt-1 text-right font-mono-tabular text-[11px] text-zinc-400">
-                        {progress.percent}%
-                      </div>
-                    </div>
-                  )}
-                  {progress?.optimizedPrompt && (
-                    <div className="mt-4 w-full max-w-md rounded-lg border border-white/[0.08] bg-[#121216] p-3 text-left">
-                      <div className="text-[11px] font-medium text-zinc-400">
-                        AI 모델로 전달된 영어 합성 프롬프트
-                      </div>
-                      <p className="mt-1 text-xs leading-relaxed text-zinc-300">
-                        {progress.optimizedPrompt}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              ) : errorMsg ? (
-                <div className="flex aspect-video w-full flex-col items-center justify-center rounded-lg border border-rose-500/30 bg-[#09090B] px-6 py-8 text-center">
-                  <AlertTriangle className="h-8 w-8 text-rose-400" />
-                  <div className="mt-3 text-sm font-semibold text-zinc-100">
-                    AI 영상 합성을 완료할 수 없습니다
-                  </div>
-                  <p className="mt-2 max-w-md text-xs leading-relaxed text-rose-300">
-                    {errorMsg}
-                  </p>
-                  <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-                    {mode === "ai-style-fusion" && (
-                      <button
-                        type="button"
-                        onClick={() => onChangeMode("background-replace")}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 cursor-pointer"
-                      >
-                        <Play className="h-3.5 w-3.5" />
-                        즉시 실행 가능한 AI 배경 교체로 전환
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={triggerComposite}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.14] bg-[#18181D] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#22222A] cursor-pointer"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      다시 시도
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onGoToEngineSelect}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#18181D] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-[#22222A] cursor-pointer"
-                    >
-                      엔진 변경
-                    </button>
-                  </div>
-                </div>
-              ) : activeClip ? (
-                <VideoCompareMonitor clip={activeClip} />
-              ) : canShowLivePreview ? (
-                <div className="space-y-3">
-                  <div className="relative overflow-hidden rounded-lg border border-white/[0.08] bg-[#09090B]">
-                    <div className="relative flex aspect-video w-full items-center justify-center bg-black">
-                      <canvas
-                        ref={previewCanvasRef}
-                        className="max-h-full max-w-full object-contain"
-                      />
-                      {isPreviewRendering && (
-                        <div className="absolute inset-0 flex items-center justify-center bg-black/55">
-                          <div className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-[#121216] px-3 py-2 text-xs text-zinc-200">
-                            <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                            {mode === "face-track-mask"
-                              ? "AI 얼굴 위치·각도 추적 미리보기 중..."
-                              : "AI 매팅 미리보기 적용 중..."}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                  {previewError ? (
-                    <p className="text-xs text-rose-400">{previewError}</p>
-                  ) : mode === "face-track-mask" ? (
-                    <p className="text-xs text-zinc-400">
-                      {detectedFaceCount === null
-                        ? "첫 프레임의 얼굴 랜드마크를 분석 중입니다..."
-                        : detectedFaceCount > 0
-                        ? `첫 프레임에서 얼굴 ${detectedFaceCount}개 감지됨 · '${getFaceMaskPreset(faceMaskSettings.presetId).nameKo}' 위치와 기울기가 자동 추적 적용되었습니다.`
-                        : "첫 프레임에서는 얼굴이 감지되지 않았습니다. 전체 영상 합성 시 얼굴이 등장하는 구간부터 자동으로 위치·각도를 추적합니다."}
-                    </p>
-                  ) : (
-                    <p className="text-xs text-zinc-400">
-                      슬라이더를 조절하면 첫 프레임에 AI 인물 매팅·오버레이 합성 결과가 실시간 반영됩니다. 만족스러우면 왼쪽의 <strong>AI 영상 합성 시작</strong>을 눌러 전체 영상을 렌더링하세요.
-                    </p>
-                  )}
-                </div>
-              ) : (
-                <div className="flex aspect-video w-full flex-col items-center justify-center rounded-lg border border-white/[0.08] bg-[#09090B] px-6 text-center">
-                  <Film className="h-7 w-7 text-zinc-500" />
-                  <div className="mt-3 text-sm font-medium text-zinc-300">
-                    원본 영상과 합성 이미지를 업로드하세요
-                  </div>
-                  <p className="mt-1 max-w-md text-xs leading-relaxed text-zinc-500">
-                    배경 교체와 이미지 오버레이는 업로드 즉시 실시간 미리보기를 제공하며, 합성 완료 후 원본과 결과를 나란히 비교 재생하고 다운로드할 수 있습니다.
-                  </p>
-                </div>
+              {activeClip && (
+                <button
+                  type="button"
+                  onClick={() => onSelectClip("")}
+                  className="rounded-lg border border-white/[0.12] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.05] cursor-pointer"
+                >
+                  미리보기로 돌아가기
+                </button>
               )}
             </div>
-          </div>
 
-          {/* Session Composite Clips History */}
-          {clips.length > 0 && (
-            <div className="rounded-xl border border-white/[0.08] bg-[#121216] p-5">
-              <div className="flex items-center justify-between">
-                <h3 className="font-display text-sm font-semibold text-zinc-100">
-                  이번 세션 합성 영상
-                </h3>
-                <span className="text-xs font-mono-tabular text-zinc-500">
-                  총 {clips.length}개
-                </span>
+            {/* Error Banner */}
+            {errorMsg && (
+              <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-200">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                <div className="space-y-1">
+                  <p className="font-semibold text-rose-100">
+                    AI 얼굴 합성 오류
+                  </p>
+                  <p className="leading-relaxed text-rose-200/90">{errorMsg}</p>
+                </div>
               </div>
+            )}
 
-              <div className="mt-3 divide-y divide-white/[0.06]">
+            {/* Progress Bar while Compositing */}
+            {isCompositing && progress && (
+              <div className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-4">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-2 font-medium text-amber-200">
+                    <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                    {progress.stageLabel}
+                  </span>
+                  {typeof progress.percent === "number" && (
+                    <span className="font-mono-tabular font-semibold text-amber-300">
+                      {progress.percent}%
+                    </span>
+                  )}
+                </div>
+                <div className="h-2 overflow-hidden rounded-full bg-white/[0.08]">
+                  <div
+                    className="h-full rounded-full bg-amber-500 transition-all duration-300"
+                    style={{ width: `${progress.percent ?? 15}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Result Video Compare Monitor OR Live Keyframe Preview */}
+            {activeClip ? (
+              <VideoCompareMonitor clip={activeClip} />
+            ) : !sourceVideo || !compositeImage ? (
+              <div className="flex min-h-[340px] flex-col items-center justify-center rounded-xl border border-dashed border-white/[0.1] bg-[#09090B]/70 p-8 text-center">
+                <UserRound className="h-10 w-10 text-zinc-600" />
+                <p className="mt-3 text-sm font-medium text-zinc-300">
+                  원본 영상과 합성할 인물 사진을 모두 올려주세요
+                </p>
+                <p className="mt-1.5 max-w-md text-xs leading-relaxed text-zinc-500">
+                  두 파일이 준비되면 첫 프레임 얼굴 합성 결과가 여기에 즉시 미리보기로 표시됩니다. 슬라이더로 피부톤과 경계를 맞춘 뒤 전체 영상 합성을 실행하세요.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <div className="relative flex min-h-[300px] items-center justify-center overflow-hidden rounded-xl border border-white/[0.1] bg-black">
+                  {faceSwapSettings.engineMode === "deep-gpu" ? (
+                    deepPreviewUrl ? (
+                      <img
+                        src={deepPreviewUrl}
+                        alt="딥러닝 얼굴 합성 미리보기"
+                        className="max-h-[440px] max-w-full object-contain"
+                      />
+                    ) : (
+                      <img
+                        src={sourceVideo.keyframeDataUrl}
+                        alt="원본 첫 프레임"
+                        className="max-h-[440px] max-w-full object-contain opacity-60"
+                      />
+                    )
+                  ) : (
+                    <canvas
+                      ref={previewCanvasRef}
+                      className="max-h-[440px] max-w-full object-contain"
+                    />
+                  )}
+                  {isPreviewLoading && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/55 backdrop-blur-[1px]">
+                      <div className="flex items-center gap-2 rounded-lg bg-[#121216]/95 px-3.5 py-2 text-xs text-zinc-200">
+                        <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
+                        {faceSwapSettings.engineMode === "deep-gpu"
+                          ? "딥러닝 신경망(InsightFace) 첫 프레임 얼굴 합성 미리보기 생성 중..."
+                          : "얼굴 랜드마크 분석 및 미리보기 합성 중..."}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {previewError ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-rose-300">
+                    <span className="flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      {previewError}
+                    </span>
+                    {faceSwapSettings.engineMode === "deep-gpu" && (
+                      <button
+                        type="button"
+                        onClick={() => setDeepPreviewRefreshKey((k) => k + 1)}
+                        className="rounded-md border border-white/[0.14] px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-white/[0.06] cursor-pointer"
+                      >
+                        미리보기 재시도
+                      </button>
+                    )}
+                  </div>
+                ) : faceSwapSettings.engineMode === "deep-gpu" ? (
+                  <p className="text-xs text-emerald-300/90">
+                    {deepPreviewUrl
+                      ? "딥러닝 InsightFace 첫 프레임 미리보기 완료 · 마음에 드시면 왼쪽 'AI 얼굴 합성 영상 생성' 버튼으로 전체 영상을 합성하세요."
+                      : "딥러닝 미리보기를 준비 중입니다..."}
+                  </p>
+                ) : detectedVideoFaces !== null ? (
+                  <p className="text-xs text-zinc-400">
+                    {detectedVideoFaces > 0
+                      ? `첫 프레임에서 얼굴 ${detectedVideoFaces}개 감지됨 · 로컬 2D 비율 보존 + 조명 전이 적용됨`
+                      : "첫 프레임에서 얼굴이 감지되지 않았습니다. 영상 중간에 얼굴이 등장하면 전체 합성 시 자동으로 추적·합성됩니다."}
+                  </p>
+                ) : null}
+              </div>
+            )}
+          </section>
+
+          {/* Generated Clips History */}
+          {clips.length > 0 && (
+            <section className="rounded-xl border border-white/[0.08] bg-[#121216] p-5 space-y-3">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                최근 얼굴 합성 결과 ({clips.length})
+              </h3>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {clips.map((clip) => {
-                  const selected = clip.id === activeClip?.id;
+                  const selected = clip.id === activeClipId;
                   return (
                     <button
                       key={clip.id}
                       type="button"
                       onClick={() => onSelectClip(clip.id)}
-                      className={`flex w-full items-center justify-between gap-3 py-2.5 text-left transition-colors cursor-pointer ${
+                      className={`flex flex-col items-start rounded-lg border p-3 text-left transition cursor-pointer ${
                         selected
-                          ? "text-zinc-100"
-                          : "text-zinc-400 hover:text-zinc-200"
+                          ? "border-amber-500/50 bg-amber-500/10"
+                          : "border-white/[0.08] bg-[#09090B] hover:border-white/[0.2]"
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <span
-                            className={`font-semibold ${
-                              selected ? "text-amber-400" : "text-zinc-200"
-                            }`}
-                          >
-                            {clip.modeLabel}
-                          </span>
-                          <span className="text-zinc-600">·</span>
-                          <span>{clip.pluginName}</span>
-                          <span className="text-zinc-600">·</span>
-                          <span className="font-mono-tabular">
-                            {clip.durationSec}초
-                          </span>
-                        </div>
-                        <p className="mt-0.5 truncate text-xs text-zinc-400">
-                          {clip.sourceFileName} + {clip.imageFileName || "프롬프트"}
-                        </p>
-                      </div>
-                      <span className="shrink-0 font-mono-tabular text-[11px] text-zinc-500">
+                      <span className="w-full truncate text-xs font-medium text-zinc-100">
+                        {clip.sourceFileName} ← {clip.imageFileName}
+                      </span>
+                      <span className="mt-1 font-mono-tabular text-[11px] text-zinc-400">
+                        {clip.width}×{clip.height} ·{" "}
+                        {formatDurationKo(clip.durationSec)} ·{" "}
                         {formatClipTime(clip.createdAt)}
                       </span>
                     </button>
                   );
                 })}
               </div>
-            </div>
+            </section>
           )}
-        </section>
+        </div>
       </div>
     </div>
   );

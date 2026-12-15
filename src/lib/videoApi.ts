@@ -1,3 +1,7 @@
+import {
+  NEUTRAL_PROMPT_RECIPE,
+  type PromptVisualRecipe,
+} from "../types/composite";
 import type {
   ImageSequenceMode,
   ServerEngineHealth,
@@ -234,6 +238,7 @@ export async function generateGeminiRealVideo(params: {
   aspectRatio: VideoAspectRatio;
   durationSec: VideoDurationSec;
   resolution: VideoResolution;
+  apiKey?: string;
   signal?: AbortSignal;
   onProgress?: (progress: VideoGenerationProgress) => void;
 }): Promise<RealVideoOutput> {
@@ -244,9 +249,15 @@ export async function generateGeminiRealVideo(params: {
     aspectRatio,
     durationSec,
     resolution,
+    apiKey,
     signal,
     onProgress,
   } = params;
+
+  const trimmedApiKey = apiKey?.trim() || "";
+  const authHeaders: Record<string, string> = trimmedApiKey
+    ? { "x-gemini-api-key": trimmedApiKey }
+    : {};
 
   onProgress?.({
     stageLabel:
@@ -255,7 +266,7 @@ export async function generateGeminiRealVideo(params: {
 
   const startRes = await fetch("/api/video/gemini/start", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     signal,
     body: JSON.stringify({
       images: images.map((img) => ({
@@ -268,6 +279,7 @@ export async function generateGeminiRealVideo(params: {
       aspectRatio,
       durationSec,
       resolution,
+      ...(trimmedApiKey ? { apiKey: trimmedApiKey } : {}),
     }),
   });
 
@@ -322,7 +334,7 @@ export async function generateGeminiRealVideo(params: {
 
     const statusRes = await fetch(
       `/api/video/gemini/status/${encodeURIComponent(interactionId)}`,
-      { signal }
+      { signal, headers: authHeaders }
     );
     const statusData = (await statusRes.json().catch(() => ({}))) as {
       status?: string;
@@ -625,5 +637,176 @@ export async function generateExternalCompositeVideo(params: {
     fileExtension: data.fileExtension || "mp4",
     optimizedPrompt: data.optimizedPrompt,
     engineDetailLabel: `${params.pluginName} 외부 AI 합성 API`,
+  };
+}
+
+export async function generateDeepFaceSwapPreview(params: {
+  sourceFaceBase64: string;
+  sourceFaceMimeType: string;
+  targetFrameBase64: string;
+  targetFrameMimeType: string;
+  signal?: AbortSignal;
+}): Promise<{ previewDataUrl: string; usedSpaceId: string }> {
+  const res = await fetch("/api/video/faceswap/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: params.signal,
+    body: JSON.stringify({
+      sourceFaceBase64: params.sourceFaceBase64,
+      sourceFaceMimeType: params.sourceFaceMimeType,
+      targetFrameBase64: params.targetFrameBase64,
+      targetFrameMimeType: params.targetFrameMimeType,
+    }),
+  });
+
+  const data = (await res.json().catch(() => ({}))) as {
+    previewDataUrl?: string;
+    usedSpaceId?: string;
+    error?: string;
+  };
+
+  if (!res.ok || !data.previewDataUrl) {
+    throw new Error(
+      data.error || `딥러닝 얼굴 합성 미리보기 생성 실패 (HTTP ${res.status})`
+    );
+  }
+
+  return {
+    previewDataUrl: data.previewDataUrl,
+    usedSpaceId: data.usedSpaceId || "tonyassi/face-swap",
+  };
+}
+
+export async function generateDeepFaceSwapVideo(params: {
+  sourceFaceBase64: string;
+  sourceFaceMimeType: string;
+  sourceFaceFileName: string;
+  targetVideoBase64: string;
+  targetVideoMimeType: string;
+  targetVideoFileName: string;
+  enableFaceEnhancer: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: { stageLabel: string; percent?: number }) => void;
+}): Promise<{
+  videoUrl: string;
+  mimeType: string;
+  fileExtension: "mp4" | "webm";
+  engineDetailLabel: string;
+}> {
+  params.onProgress?.({
+    stageLabel:
+      "1단계: 원본 영상과 인물 사진을 딥러닝 GPU 얼굴 합성 서버로 전송 중...",
+    percent: 10,
+  });
+
+  const startRes = await fetch("/api/video/faceswap/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: params.signal,
+    body: JSON.stringify({
+      sourceFaceBase64: params.sourceFaceBase64,
+      sourceFaceMimeType: params.sourceFaceMimeType,
+      sourceFaceFileName: params.sourceFaceFileName,
+      targetVideoBase64: params.targetVideoBase64,
+      targetVideoMimeType: params.targetVideoMimeType,
+      targetVideoFileName: params.targetVideoFileName,
+      enableFaceEnhancer: params.enableFaceEnhancer,
+    }),
+  });
+
+  const startData = (await startRes.json().catch(() => ({}))) as {
+    jobId?: string;
+    error?: string;
+  };
+
+  if (!startRes.ok || !startData.jobId) {
+    throw new Error(
+      startData.error || `딥러닝 얼굴 합성 시작 실패 (HTTP ${startRes.status})`
+    );
+  }
+
+  const jobId = startData.jobId;
+  const maxPollAttempts = 120; // up to ~6 minutes
+
+  for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
+    await sleep(3000, params.signal);
+
+    const statusRes = await fetch(
+      `/api/video/faceswap/status/${encodeURIComponent(jobId)}`,
+      { signal: params.signal }
+    );
+    const statusData = (await statusRes.json().catch(() => ({}))) as {
+      status?: string;
+      stageLabel?: string;
+      videoUrl?: string;
+      mimeType?: string;
+      usedSpaceId?: string;
+      error?: string;
+    };
+
+    if (!statusRes.ok) {
+      throw new Error(
+        statusData.error ||
+          `딥러닝 얼굴 합성 상태 조회 실패 (HTTP ${statusRes.status})`
+      );
+    }
+
+    if (statusData.status === "completed" && statusData.videoUrl) {
+      const mimeType = statusData.mimeType || "video/mp4";
+      return {
+        videoUrl: statusData.videoUrl,
+        mimeType,
+        fileExtension: mimeType.includes("webm") ? "webm" : "mp4",
+        engineDetailLabel: `딥러닝 GPU 얼굴 합성 (${statusData.usedSpaceId || "InsightFace + GFPGAN"})`,
+      };
+    }
+
+    if (statusData.status === "failed") {
+      throw new Error(
+        statusData.error || "딥러닝 GPU 얼굴 합성 작업이 실패했습니다."
+      );
+    }
+
+    const pct = Math.min(94, 15 + Math.round(attempt * 1.6));
+    params.onProgress?.({
+      stageLabel:
+        statusData.stageLabel ||
+        "2단계: 딥러닝 GPU 서버에서 프레임별 얼굴 합성 및 복원 중...",
+      percent: pct,
+    });
+  }
+
+  throw new Error(
+    "딥러닝 얼굴 합성 대기 시간(6분)이 초과되었습니다. 더 짧은 영상 클립으로 다시 시도해 주세요."
+  );
+}
+
+export async function interpretFaceSwapPrompt(
+  prompt: string,
+  signal?: AbortSignal
+): Promise<{ recipe: PromptVisualRecipe; source: string }> {
+  const trimmed = prompt.trim();
+  if (!trimmed) {
+    return { recipe: NEUTRAL_PROMPT_RECIPE, source: "default" };
+  }
+
+  const res = await fetch("/api/video/faceswap/interpret-prompt", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({ prompt: trimmed }),
+  });
+
+  if (!res.ok) {
+    return { recipe: NEUTRAL_PROMPT_RECIPE, source: "fallback" };
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    recipe?: PromptVisualRecipe;
+    source?: string;
+  };
+  return {
+    recipe: data.recipe ?? NEUTRAL_PROMPT_RECIPE,
+    source: data.source ?? "fallback",
   };
 }
