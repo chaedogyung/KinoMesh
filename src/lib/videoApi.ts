@@ -726,10 +726,10 @@ export async function generateDeepFaceSwapVideo(params: {
   }
 
   const jobId = startData.jobId;
-  const maxPollAttempts = 120; // up to ~6 minutes
+  const maxPollAttempts = 900; // up to ~30 minutes (900 * 2s)
 
   for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
-    await sleep(3000, params.signal);
+    await sleep(2000, params.signal);
 
     const statusRes = await fetch(
       `/api/video/faceswap/status/${encodeURIComponent(jobId)}`,
@@ -738,6 +738,7 @@ export async function generateDeepFaceSwapVideo(params: {
     const statusData = (await statusRes.json().catch(() => ({}))) as {
       status?: string;
       stageLabel?: string;
+      progressPercent?: number;
       videoUrl?: string;
       mimeType?: string;
       usedSpaceId?: string;
@@ -767,7 +768,10 @@ export async function generateDeepFaceSwapVideo(params: {
       );
     }
 
-    const pct = Math.min(94, 15 + Math.round(attempt * 1.6));
+    const pct =
+      typeof statusData.progressPercent === "number"
+        ? Math.min(99, Math.max(5, Math.round(statusData.progressPercent)))
+        : Math.min(94, 15 + Math.round(attempt * 1.2));
     params.onProgress?.({
       stageLabel:
         statusData.stageLabel ||
@@ -777,7 +781,7 @@ export async function generateDeepFaceSwapVideo(params: {
   }
 
   throw new Error(
-    "딥러닝 얼굴 합성 대기 시간(6분)이 초과되었습니다. 더 짧은 영상 클립으로 다시 시도해 주세요."
+    "딥러닝 얼굴 합성 대기 시간(30분)이 초과되었습니다. 더 짧은 영상 클립으로 다시 시도해 주세요."
   );
 }
 

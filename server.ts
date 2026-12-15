@@ -42,6 +42,7 @@ interface VideoErrorDiagnostics {
 interface FreeVideoJobState {
   status: "in_progress" | "completed" | "failed";
   stageLabel: string;
+  progressPercent?: number;
   optimizedPrompt: string;
   videoUrl?: string;
   mimeType?: string;
@@ -1412,18 +1413,20 @@ async function createServer() {
       ).replace(/\/$/, "");
 
       void (async () => {
-        // 0) Try Local RTX 5060 GPU Server first if running
+        // 0) Try Local GPU Server first if running (async job + live frame progress, no 5-min fetch timeout)
+        let localGpuAccepted = false;
         try {
           const probeCtrl = new AbortController();
-          const probeTimer = setTimeout(() => probeCtrl.abort(), 600);
+          const probeTimer = setTimeout(() => probeCtrl.abort(), 1500);
           const healthRes = await fetch(`${localGpuBase}/health`, {
             signal: probeCtrl.signal,
           });
           clearTimeout(probeTimer);
           if (healthRes.ok) {
             job.stageLabel =
-              "2단계: 내 노트북 RTX GPU 서버(127.0.0.1:8765)에서 고속 딥러닝 얼굴 합성 중...";
-            const localRes = await fetch(`${localGpuBase}/swap-video`, {
+              "2단계: 로컬 GPU 서버(127.0.0.1:8765)로 영상 전송 및 얼굴 합성 시작 중...";
+            job.progressPercent = 10;
+            const startRes = await fetch(`${localGpuBase}/swap-video/start`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -1432,26 +1435,85 @@ async function createServer() {
                 targetVideoFileName,
               }),
             });
-            if (localRes.ok) {
-              const localData = (await localRes.json()) as {
-                videoBase64?: string;
-                mimeType?: string;
+            if (startRes.ok) {
+              const startData = (await startRes.json()) as {
+                jobId?: string;
                 provider?: string;
               };
-              if (localData.videoBase64) {
-                const outBuf = Buffer.from(localData.videoBase64, "base64");
-                const outMime = localData.mimeType || "video/mp4";
-                cacheVideoBuffer(jobId, outBuf, outMime);
-                job.status = "completed";
-                job.stageLabel = "내 노트북 RTX GPU 얼굴 합성 완료!";
-                job.videoUrl = `/api/video/gemini/media/${encodeURIComponent(jobId)}`;
-                job.mimeType = outMime;
-                job.usedSpaceId = `로컬 RTX GPU (${localData.provider || "GPU"})`;
+              if (startData.jobId) {
+                localGpuAccepted = true;
+                const gpuJobId = startData.jobId;
+                let gpuProvider = startData.provider || "GPU";
+
+                // Poll local GPU server until completed or failed (up to 30 minutes)
+                const maxLocalPolls = 1200; // 1200 * 1.5s = 30 min
+                for (let p = 0; p < maxLocalPolls; p++) {
+                  await new Promise((r) => setTimeout(r, 1500));
+                  const stRes = await fetch(
+                    `${localGpuBase}/swap-video/status/${encodeURIComponent(gpuJobId)}`
+                  );
+                  if (!stRes.ok) {
+                    throw new Error(
+                      `로컬 GPU 서버 상태 조회 실패 (HTTP ${stRes.status})`
+                    );
+                  }
+                  const stData = (await stRes.json()) as {
+                    status?: string;
+                    percent?: number;
+                    stageLabel?: string;
+                    provider?: string;
+                    error?: string;
+                  };
+                  if (stData.provider) gpuProvider = stData.provider;
+                  if (stData.stageLabel) {
+                    job.stageLabel = `2단계: ${stData.stageLabel}`;
+                  }
+                  if (typeof stData.percent === "number") {
+                    job.progressPercent = stData.percent;
+                  }
+
+                  if (stData.status === "completed") {
+                    const binRes = await fetch(
+                      `${localGpuBase}/swap-video/result/${encodeURIComponent(gpuJobId)}`
+                    );
+                    if (!binRes.ok) {
+                      throw new Error(
+                        `로컬 GPU 결과 영상 다운로드 실패 (HTTP ${binRes.status})`
+                      );
+                    }
+                    const outBuf = Buffer.from(await binRes.arrayBuffer());
+                    const outMime = "video/mp4";
+                    cacheVideoBuffer(jobId, outBuf, outMime);
+                    job.status = "completed";
+                    job.progressPercent = 100;
+                    job.stageLabel = "로컬 GPU 얼굴 합성 완료!";
+                    job.videoUrl = `/api/video/gemini/media/${encodeURIComponent(jobId)}`;
+                    job.mimeType = outMime;
+                    job.usedSpaceId = `로컬 GPU (${gpuProvider})`;
+                    return;
+                  }
+
+                  if (stData.status === "failed") {
+                    job.status = "failed";
+                    job.error =
+                      stData.error || "로컬 GPU 얼굴 합성 처리 중 오류가 발생했습니다.";
+                    return;
+                  }
+                }
+
+                job.status = "failed";
+                job.error =
+                  "로컬 GPU 얼굴 합성 대기 시간(30분)을 초과했습니다. 더 짧은 영상 클립으로 시도해 주세요.";
                 return;
               }
             }
           }
         } catch (localErr) {
+          if (localGpuAccepted) {
+            job.status = "failed";
+            job.error = `로컬 GPU 얼굴 합성 오류: ${extractErrorText(localErr)}`;
+            return;
+          }
           console.warn(
             "[faceswap] local GPU server not reachable, using HF cloud:",
             extractErrorText(localErr)
@@ -1576,6 +1638,7 @@ async function createServer() {
     return res.json({
       status: job.status,
       stageLabel: job.stageLabel,
+      progressPercent: job.progressPercent,
       videoUrl: job.videoUrl,
       mimeType: job.mimeType,
       usedSpaceId: job.usedSpaceId,
