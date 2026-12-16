@@ -3,8 +3,16 @@ uvicorn>=0.32.0
 pydantic>=2.9.0
 numpy>=1.26.0,<2.3.0
 opencv-python>=4.10.0
+pillow>=10.4.0
 insightface>=0.7.3
 huggingface_hub>=0.26.0
+# Image-to-Video (LTX-Video) on local NVIDIA RTX GPU (PyTorch CUDA is installed via cu128 index in start_rtx_server.ps1):
+diffusers>=0.32.0
+transformers>=4.46.0
+accelerate>=1.0.0
+sentencepiece>=0.2.0
+safetensors>=0.4.5
+imageio-ffmpeg>=0.5.1
 # Windows RTX 5060 GPU acceleration without needing separate CUDA Toolkit install:
 # (If you have CUDA 12 Toolkit installed, you may replace onnxruntime-directml with onnxruntime-gpu)
 onnxruntime-directml>=1.19.0

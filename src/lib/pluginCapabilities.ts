@@ -2,6 +2,7 @@ import type { CompositeMode } from "../types/composite";
 import type { AiPlugin } from "../types/plugin";
 
 export type PluginConnectionKind =
+  | "local-gpu"
   | "free-hf"
   | "free-local-ai"
   | "gemini-real"
@@ -10,6 +11,7 @@ export type PluginConnectionKind =
   | "unconfigured";
 
 export type PluginQuotaPool =
+  | "local-gpu"
   | "hf-zerogpu"
   | "gemini"
   | "external"
@@ -52,6 +54,31 @@ export function isLoopbackEndpointUrl(url?: string): boolean {
 }
 
 export function getPluginConnectionInfo(plugin: AiPlugin): PluginConnectionInfo {
+  if (plugin.id === "local-rtx-gpu") {
+    if (isBrowserLocalRuntime()) {
+      return {
+        kind: "local-gpu",
+        quotaPool: "local-gpu",
+        isConnected: true,
+        supportsImageToVideo: true,
+        labelKo: "내 PC 그래픽카드 직결 (CUDA · 할당량 무제한)",
+        shortTagKo: "내 PC GPU",
+        detailKo:
+          "내 PC의 NVIDIA RTX 그래픽카드(local-gpu\\start_rtx_server.ps1 · 127.0.0.1:8765)로 LTX-Video 모델을 직접 실행해 이미지를 실제 AI 영상으로 변환합니다.",
+      };
+    }
+    return {
+      kind: "local-only",
+      quotaPool: "local-gpu",
+      isConnected: false,
+      supportsImageToVideo: true,
+      labelKo: "로컬 PC 전용 (localhost 실행 필요)",
+      shortTagKo: "로컬 PC 전용",
+      detailKo:
+        "내 PC 그래픽카드 엔진은 로컬 환경(localhost:3000)에서 실행할 때만 연결할 수 있습니다.",
+    };
+  }
+
   if (plugin.id === "mediapipe-ai-matte") {
     return {
       kind: "free-local-ai",
@@ -183,9 +210,9 @@ export function getIndependentAlternativePlugins(
     .sort((a, b) => {
       const ca = getPluginConnectionInfo(a);
       const cb = getPluginConnectionInfo(b);
-      // Prefer Gemini or connected external API first when leaving ZeroGPU
+      // Prefer Local GPU, then Gemini or connected external API first when leaving ZeroGPU
       const rank = (k: PluginConnectionKind) =>
-        k === "gemini-real" ? 0 : k === "external-api" ? 1 : 2;
+        k === "local-gpu" ? 0 : k === "gemini-real" ? 1 : k === "external-api" ? 2 : 3;
       return rank(ca.kind) - rank(cb.kind) || a.priority - b.priority;
     });
 }
@@ -204,6 +231,20 @@ export function isPluginReadyForComposite(
 }
 
 export function pickBestUsablePluginId(plugins: AiPlugin[]): string {
+  // 0. Prefer Local PC RTX GPU when running on localhost
+  const localGpuPlugin = plugins.find((p) => {
+    const conn = getPluginConnectionInfo(p);
+    return (
+      p.enabled &&
+      conn.kind === "local-gpu" &&
+      conn.isConnected &&
+      p.quotaLimit - p.usedTokens > 0
+    );
+  });
+  if (localGpuPlugin) {
+    return localGpuPlugin.id;
+  }
+
   // 1. Prefer enabled built-in free AI API plugins with remaining tokens
   const freeConnected = plugins.filter((p) => {
     const conn = getPluginConnectionInfo(p);

@@ -36,6 +36,7 @@ export interface GeneratedVideoClip {
 
 export interface VideoGenerationProgress {
   stageLabel: string;
+  percent?: number;
   optimizedPrompt?: string;
 }
 
@@ -52,10 +53,23 @@ export interface VideoGenerationError {
   diagnostics?: VideoErrorDiagnostics;
 }
 
+export interface LocalGpuHealth {
+  reachable: boolean;
+  baseUrl: string;
+  gpuName: string | null;
+  cudaAvailable: boolean;
+  vramTotalMb: number | null;
+  i2vAvailable: boolean;
+  i2vModelLoaded: boolean;
+  i2vModelId: string | null;
+}
+
 export interface ServerEngineHealth {
   ok: boolean;
   hasGeminiKey: boolean;
   hasHfToken: boolean;
   hfTokenValidPrefix: boolean;
+  isLocalRuntime?: boolean;
+  localGpu?: LocalGpuHealth;
 }
 

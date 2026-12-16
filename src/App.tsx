@@ -54,6 +54,7 @@ import {
   generateFreeHfCompositeV2V,
   generateFreeHfVideo,
   generateGeminiRealVideo,
+  generateLocalGpuVideo,
   interpretFaceSwapPrompt,
 } from "./lib/videoApi";
 import { fileToBase64 } from "./lib/videoFileUtils";
@@ -190,26 +191,23 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastMsg]);
 
-  useEffect(() => {
-    let mounted = true;
-    void fetchServerHealth()
-      .then((health) => {
-        if (mounted) setServerHealth(health);
-      })
-      .catch(() => {
-        if (mounted) {
-          setServerHealth({
-            ok: false,
-            hasGeminiKey: false,
-            hasHfToken: false,
-            hfTokenValidPrefix: false,
-          });
-        }
+  const refreshServerHealth = useCallback(async () => {
+    try {
+      const health = await fetchServerHealth();
+      setServerHealth(health);
+    } catch {
+      setServerHealth({
+        ok: false,
+        hasGeminiKey: false,
+        hasHfToken: false,
+        hfTokenValidPrefix: false,
       });
-    return () => {
-      mounted = false;
-    };
+    }
   }, []);
+
+  useEffect(() => {
+    void refreshServerHealth();
+  }, [refreshServerHealth]);
 
   const activePlugin = useMemo(() => {
     return plugins.find((p) => p.id === activePluginId) ?? plugins[0];
@@ -435,7 +433,19 @@ export default function App() {
           engineDetailLabel?: string;
         };
 
-        if (conn.kind === "free-hf") {
+        if (conn.kind === "local-gpu") {
+          result = await generateLocalGpuVideo({
+            pluginName: target.name,
+            images: request.images,
+            prompt: request.prompt,
+            mode: request.mode,
+            aspectRatio: request.aspectRatio,
+            durationSec: request.durationSec,
+            resolution: request.resolution,
+            signal: controller.signal,
+            onProgress: (prog) => setVideoProgress(prog),
+          });
+        } else if (conn.kind === "free-hf") {
           result = await generateFreeHfVideo({
             pluginId: target.id,
             pluginName: target.name,
@@ -1216,6 +1226,7 @@ export default function App() {
               }}
               onRequestGenerate={handleRequestImageToVideo}
               onCancelGenerate={handleCancelVideoGeneration}
+              onRefreshServerHealth={refreshServerHealth}
               onNotify={setToastMsg}
             />
           ) : activeMenu === "video-composite" && activePlugin ? (

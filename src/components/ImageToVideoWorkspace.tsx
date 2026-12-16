@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Cpu,
   Download,
   Eye,
   EyeOff,
@@ -14,6 +15,7 @@ import {
   KeyRound,
   Loader2,
   Play,
+  RefreshCw,
   RotateCcw,
   SlidersHorizontal,
   Square,
@@ -79,6 +81,7 @@ interface ImageToVideoWorkspaceProps {
   onSwitchToPluginAndRetry: (pluginId: string, req: VideoGenerationRequest) => void;
   onRequestGenerate: (req: VideoGenerationRequest) => void;
   onCancelGenerate: () => void;
+  onRefreshServerHealth?: () => Promise<void> | void;
   onNotify: (msg: string) => void;
 }
 
@@ -136,12 +139,14 @@ export function ImageToVideoWorkspace({
   onSwitchToPluginAndRetry,
   onRequestGenerate,
   onCancelGenerate,
+  onRefreshServerHealth,
   onNotify,
 }: ImageToVideoWorkspaceProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [showRawError, setShowRawError] = useState(true);
+  const [isRefreshingGpu, setIsRefreshingGpu] = useState(false);
   const [geminiApiKey, setGeminiApiKey] = useState<string>(() => {
     try {
       return localStorage.getItem("kinomesh_gemini_api_key") || "";
@@ -337,7 +342,9 @@ export function ImageToVideoWorkspace({
                 className={`text-xs font-medium ${
                   conn.kind === "gemini-real"
                     ? "text-sky-400"
-                    : conn.kind === "free-hf" || conn.kind === "external-api"
+                    : conn.kind === "local-gpu" ||
+                      conn.kind === "free-hf" ||
+                      conn.kind === "external-api"
                     ? "text-emerald-400"
                     : "text-amber-400"
                 }`}
@@ -377,6 +384,50 @@ export function ImageToVideoWorkspace({
           >
             {health.labelKo}
           </span>
+          {conn.kind === "local-gpu" && (
+            <>
+              <span className="text-zinc-700">·</span>
+              <span
+                className={`inline-flex items-center gap-1.5 ${
+                  serverHealth?.localGpu?.reachable &&
+                  serverHealth?.localGpu?.i2vAvailable
+                    ? "text-emerald-300"
+                    : "text-amber-300"
+                }`}
+              >
+                <Cpu className="h-3.5 w-3.5 shrink-0" />
+                {serverHealth?.localGpu?.reachable
+                  ? serverHealth.localGpu.i2vAvailable
+                    ? `${serverHealth.localGpu.gpuName || "NVIDIA RTX GPU"}${
+                        serverHealth.localGpu.vramTotalMb
+                          ? ` (${serverHealth.localGpu.vramTotalMb}MB VRAM)`
+                          : ""
+                      } · CUDA 연결됨 (${serverHealth.localGpu.i2vModelId || "LTX-Video"})`
+                    : "로컬 GPU 서버 응답함 · CUDA/diffusers 패키지 설치 필요"
+                  : "로컬 GPU 서버 미실행 (127.0.0.1:8765)"}
+              </span>
+              {onRefreshServerHealth && (
+                <button
+                  type="button"
+                  disabled={isRefreshingGpu}
+                  onClick={async () => {
+                    setIsRefreshingGpu(true);
+                    try {
+                      await onRefreshServerHealth();
+                    } finally {
+                      setIsRefreshingGpu(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded border border-white/[0.12] bg-[#18181D] px-2 py-0.5 text-[11px] text-zinc-300 hover:bg-[#22222A] hover:text-zinc-100 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${isRefreshingGpu ? "animate-spin" : ""}`}
+                  />
+                  상태 새로고침
+                </button>
+              )}
+            </>
+          )}
           {conn.kind === "free-hf" && (
             <>
               <span className="text-zinc-700">·</span>
@@ -470,6 +521,66 @@ export function ImageToVideoWorkspace({
           </div>
         )}
       </section>
+
+      {/* Local RTX GPU Server Setup Banner when not reachable or missing CUDA I2V */}
+      {conn.kind === "local-gpu" &&
+        serverHealth !== null &&
+        (!serverHealth.localGpu?.reachable ||
+          !serverHealth.localGpu?.i2vAvailable) && (
+          <section
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/35 bg-amber-500/[0.06] px-5 py-3.5"
+          >
+            <div className="min-w-0 flex-1 text-xs leading-relaxed text-zinc-200">
+              <span className="font-semibold text-amber-300">
+                {serverHealth.localGpu?.reachable
+                  ? "로컬 RTX GPU 영상 변환 패키지 설치 필요"
+                  : "로컬 RTX GPU 서버 실행 안내"}
+                :{" "}
+              </span>
+              {serverHealth.localGpu?.reachable ? (
+                <>
+                  로컬 GPU 서버(127.0.0.1:8765)는 켜져 있지만 PyTorch CUDA 또는
+                  diffusers 패키지가 아직 준비되지 않았습니다. PowerShell에서{" "}
+                  <code className="rounded bg-black/40 px-1.5 py-0.5 font-mono text-[11px] text-amber-200">
+                    .\local-gpu\start_rtx_server.ps1
+                  </code>
+                  를 다시 실행해 주세요.
+                </>
+              ) : (
+                <>
+                  내 PC 그래픽카드(RTX GPU)로 이미지를 영상으로 변환하려면
+                  프로젝트 폴더에서{" "}
+                  <code className="rounded bg-black/40 px-1.5 py-0.5 font-mono text-[11px] text-amber-200">
+                    .\local-gpu\start_rtx_server.ps1
+                  </code>
+                  를 실행해 로컬 GPU 서버(127.0.0.1:8765)를 켠 뒤 아래 버튼으로
+                  연결 상태를 확인해 주세요.
+                </>
+              )}
+            </div>
+            {onRefreshServerHealth && (
+              <button
+                type="button"
+                disabled={isRefreshingGpu}
+                onClick={async () => {
+                  setIsRefreshingGpu(true);
+                  try {
+                    await onRefreshServerHealth();
+                  } finally {
+                    setIsRefreshingGpu(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-400 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${isRefreshingGpu ? "animate-spin" : ""}`}
+                />
+                GPU 연결 다시 확인
+              </button>
+            )}
+          </section>
+        )}
 
       {/* HF_TOKEN Advisory Banner with One-Click Switch to Gemini Omni */}
       {needsHfTokenAttention && (
@@ -933,7 +1044,25 @@ export function ImageToVideoWorkspace({
                       <span>{activePlugin.name}</span>
                       <span className="text-zinc-600">·</span>
                       <span>경과 {elapsedSec.toFixed(1)}초</span>
+                      {typeof progress?.percent === "number" && (
+                        <>
+                          <span className="text-zinc-600">·</span>
+                          <span className="text-amber-300">
+                            {Math.round(progress.percent)}%
+                          </span>
+                        </>
+                      )}
                     </div>
+                    {typeof progress?.percent === "number" && (
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/[0.08]">
+                        <div
+                          className="h-full rounded-full bg-amber-400 transition-all duration-300"
+                          style={{
+                            width: `${Math.max(4, Math.min(100, progress.percent))}%`,
+                          }}
+                        />
+                      </div>
+                    )}
                     {progress?.optimizedPrompt && (
                       <div className="mt-4 w-full rounded-lg border border-white/[0.08] bg-[#121216] p-3 text-left">
                         <div className="text-[11px] font-medium text-zinc-400">

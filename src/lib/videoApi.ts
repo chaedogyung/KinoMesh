@@ -47,6 +47,8 @@ export async function fetchServerHealth(): Promise<ServerEngineHealth> {
     hasGeminiKey: Boolean(data.hasGeminiKey),
     hasHfToken: Boolean(data.hasHfToken),
     hfTokenValidPrefix: Boolean(data.hfTokenValidPrefix),
+    isLocalRuntime: data.isLocalRuntime,
+    localGpu: data.localGpu,
   };
 }
 
@@ -91,6 +93,148 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }
     signal?.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+export async function generateLocalGpuVideo(params: {
+  pluginName: string;
+  images: UploadedSourceImage[];
+  prompt: string;
+  mode: ImageSequenceMode;
+  aspectRatio: VideoAspectRatio;
+  durationSec: VideoDurationSec;
+  resolution: VideoResolution;
+  signal?: AbortSignal;
+  onProgress?: (progress: VideoGenerationProgress) => void;
+}): Promise<RealVideoOutput> {
+  const {
+    pluginName,
+    images,
+    prompt,
+    mode,
+    aspectRatio,
+    durationSec,
+    resolution,
+    signal,
+    onProgress,
+  } = params;
+
+  onProgress?.({
+    stageLabel: `1단계: 내 PC 그래픽카드(로컬 RTX GPU) 서버로 이미지와 프롬프트를 전송 중...`,
+    percent: 5,
+  });
+
+  const startRes = await fetch("/api/video/local-gpu/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal,
+    body: JSON.stringify({
+      images: images.map((img) => ({
+        mimeType: img.aiMimeType,
+        base64Data: img.aiBase64Data,
+        fileName: img.fileName,
+      })),
+      prompt,
+      mode,
+      aspectRatio,
+      durationSec,
+      resolution,
+    }),
+  });
+
+  const startData = (await startRes.json().catch(() => ({}))) as {
+    jobId?: string;
+    status?: string;
+    optimizedPrompt?: string;
+    gpuName?: string;
+    modelId?: string;
+    error?: string;
+    diagnostics?: VideoErrorDiagnostics;
+  };
+
+  if (!startRes.ok || !startData.jobId) {
+    throw new VideoApiError(
+      startData.error ||
+        `${pluginName} 로컬 GPU 요청 실패 (HTTP ${startRes.status})`,
+      startData.diagnostics
+    );
+  }
+
+  const jobId = startData.jobId;
+  const optimizedPrompt = startData.optimizedPrompt;
+  const gpuLabel = startData.gpuName || "로컬 RTX GPU";
+
+  onProgress?.({
+    stageLabel: `2단계: ${gpuLabel} (${startData.modelId || "LTX-Video"})에서 실제 AI 영상을 렌더링 중...`,
+    percent: 12,
+    optimizedPrompt,
+  });
+
+  const maxPollAttempts = 900; // up to ~30 min (first-run model download + GPU render)
+  for (let attempt = 0; attempt < maxPollAttempts; attempt++) {
+    await sleep(2000, signal);
+
+    const statusRes = await fetch(
+      `/api/video/local-gpu/status/${encodeURIComponent(jobId)}`,
+      { signal }
+    );
+    const statusData = (await statusRes.json().catch(() => ({}))) as {
+      status?: string;
+      stageLabel?: string;
+      progressPercent?: number;
+      videoUrl?: string;
+      mimeType?: string;
+      usedSpaceId?: string;
+      error?: string;
+      diagnostics?: VideoErrorDiagnostics;
+    };
+
+    if (!statusRes.ok) {
+      throw new VideoApiError(
+        statusData.error ||
+          `로컬 GPU 영상 생성 상태 조회 실패 (HTTP ${statusRes.status})`,
+        statusData.diagnostics
+      );
+    }
+
+    if (statusData.status === "completed" && statusData.videoUrl) {
+      const mimeType = statusData.mimeType || "video/mp4";
+      return {
+        videoUrl: statusData.videoUrl,
+        mimeType,
+        fileExtension: mimeType.includes("webm") ? "webm" : "mp4",
+        optimizedPrompt,
+        engineDetailLabel: `내 PC GPU (${statusData.usedSpaceId || gpuLabel})`,
+      };
+    }
+
+    if (statusData.status === "failed") {
+      throw new VideoApiError(
+        statusData.error || "로컬 GPU 영상 생성에 실패했습니다.",
+        statusData.diagnostics
+      );
+    }
+
+    onProgress?.({
+      stageLabel:
+        statusData.stageLabel ||
+        `${gpuLabel}에서 AI 영상 프레임을 생성 중입니다...`,
+      percent:
+        typeof statusData.progressPercent === "number"
+          ? statusData.progressPercent
+          : undefined,
+      optimizedPrompt,
+    });
+  }
+
+  throw new VideoApiError(
+    "로컬 GPU 영상 생성 대기 시간(30분)이 초과되었습니다. 영상 길이를 줄여 다시 시도해 주세요.",
+    {
+      executedEngine: pluginName,
+      providerTarget: gpuLabel,
+      authMode: "로컬 RTX GPU",
+      rawDetail: "Client polling timeout after 1800 seconds.",
+    }
+  );
 }
 
 export async function generateFreeHfVideo(params: {

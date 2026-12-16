@@ -1,5 +1,7 @@
 import base64
 import faulthandler
+import gc
+import io
 import math
 import os
 import shutil
@@ -17,11 +19,12 @@ import onnxruntime as ort
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
+from PIL import Image
 from pydantic import BaseModel
 
 faulthandler.enable()
 
-app = FastAPI(title="KinoMesh Local RTX GPU Face-Swap Server")
+app = FastAPI(title="KinoMesh Local RTX GPU AI Video & Face-Swap Server")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -39,6 +42,13 @@ _inference_lock = threading.Lock()
 _face_analyser = None
 _face_swapper = None
 _active_provider = "unknown"
+
+I2V_MODEL_ID = os.environ.get("LOCAL_I2V_MODEL_ID", "Lightricks/LTX-Video").strip() or "Lightricks/LTX-Video"
+_i2v_model_lock = threading.Lock()
+_i2v_inference_lock = threading.Lock()
+_i2v_pipe = None
+_i2v_pipe_kind = "ltx"
+_i2v_device_label = "unknown"
 
 _jobs_lock = threading.Lock()
 _video_jobs: dict[str, dict[str, Any]] = {}
@@ -558,7 +568,7 @@ def _process_video_file(
         on_progress(frame_idx, total_frames or frame_idx, time.time() - t_start, True)
 
     # Re-encode to H.264 + copy original audio if ffmpeg is available
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = _find_ffmpeg_bin()
     output_path = raw_out_video
     if ffmpeg_bin:
         cmd = [
@@ -592,15 +602,515 @@ def _process_video_file(
     return output_path, frame_idx
 
 
+def _find_ffmpeg_bin() -> Optional[str]:
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+_gpu_info_lock = threading.Lock()
+_gpu_info_cache: Optional[dict[str, Any]] = None
+
+
+def get_gpu_info() -> dict[str, Any]:
+    global _gpu_info_cache
+    if _gpu_info_cache is not None:
+        return _gpu_info_cache
+
+    with _gpu_info_lock:
+        if _gpu_info_cache is not None:
+            return _gpu_info_cache
+
+        info: dict[str, Any] = {
+            "gpuName": None,
+            "cudaAvailable": False,
+            "vramTotalMb": None,
+            "torchVersion": None,
+            "cudaVersion": None,
+            "i2vAvailable": False,
+        }
+        try:
+            import torch
+
+            info["torchVersion"] = torch.__version__
+            info["cudaVersion"] = getattr(torch.version, "cuda", None)
+            if torch.cuda.is_available():
+                info["cudaAvailable"] = True
+                info["gpuName"] = torch.cuda.get_device_name(0)
+                props = torch.cuda.get_device_properties(0)
+                info["vramTotalMb"] = int(props.total_memory // (1024 * 1024))
+        except Exception:
+            pass
+
+        try:
+            import diffusers  # noqa: F401
+            import transformers  # noqa: F401
+
+            info["i2vAvailable"] = bool(info["cudaAvailable"])
+        except Exception:
+            info["i2vAvailable"] = False
+
+        _gpu_info_cache = info
+        return info
+
+
+# Warm up PyTorch/CUDA GPU info in background so /health responds instantly
+threading.Thread(target=get_gpu_info, daemon=True).start()
+
+
+def get_i2v_pipeline():
+    global _i2v_pipe, _i2v_pipe_kind, _i2v_device_label
+    if _i2v_pipe is not None:
+        return _i2v_pipe
+
+    with _i2v_model_lock:
+        if _i2v_pipe is not None:
+            return _i2v_pipe
+
+        try:
+            import torch
+            from diffusers import LTXImageToVideoPipeline, WanImageToVideoPipeline
+        except ImportError as exc:
+            raise RuntimeError(
+                "로컬 GPU 이미지→영상 변환 패키지(PyTorch CUDA, diffusers, transformers, accelerate)가 설치되어 있지 않습니다. "
+                "local-gpu\\start_rtx_server.ps1 를 다시 실행해 패키지를 설치해 주세요."
+            ) from exc
+
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                "CUDA 지원 NVIDIA GPU를 감지하지 못했습니다. PyTorch CUDA(cu128) 설치 및 NVIDIA 드라이버 상태를 확인해 주세요."
+            )
+
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_mb = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))
+        _i2v_device_label = f"{gpu_name} ({vram_mb}MB VRAM)"
+
+        token = os.environ.get("HF_TOKEN") or None
+        is_wan = "wan" in I2V_MODEL_ID.lower()
+        _i2v_pipe_kind = "wan" if is_wan else "ltx"
+        print(
+            f"[KinoMesh GPU I2V] Loading {I2V_MODEL_ID} ({_i2v_pipe_kind}) on {_i2v_device_label} "
+            "(first run downloads model weights)..."
+        )
+
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        if is_wan:
+            pipe = WanImageToVideoPipeline.from_pretrained(
+                I2V_MODEL_ID,
+                torch_dtype=dtype,
+                token=token,
+            )
+        else:
+            pipe = LTXImageToVideoPipeline.from_pretrained(
+                I2V_MODEL_ID,
+                torch_dtype=dtype,
+                token=token,
+            )
+
+        # Optimize for 8GB VRAM GPUs (e.g., RTX 5060 8GB)
+        if hasattr(pipe, "vae") and pipe.vae is not None:
+            if hasattr(pipe.vae, "enable_tiling"):
+                pipe.vae.enable_tiling()
+            if hasattr(pipe.vae, "enable_slicing"):
+                pipe.vae.enable_slicing()
+
+        if vram_mb <= 10240:
+            if is_wan:
+                pipe.enable_sequential_cpu_offload()
+            else:
+                pipe.enable_model_cpu_offload()
+        else:
+            pipe.to("cuda")
+
+        _i2v_pipe = pipe
+        print(
+            f"[KinoMesh GPU I2V] Ready! Model={I2V_MODEL_ID} ({_i2v_pipe_kind}), "
+            f"Device={_i2v_device_label}"
+        )
+        return _i2v_pipe
+
+
+def _prepare_i2v_pil_image(b64_data: str, target_w: int, target_h: int) -> Image.Image:
+    raw = base64.b64decode(b64_data)
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    src_w, src_h = img.size
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError("이미지 크기가 올바르지 않습니다.")
+
+    # Center-crop to match target aspect ratio before resizing cleanly
+    target_ratio = target_w / target_h
+    src_ratio = src_w / src_h
+    if src_ratio > target_ratio:
+        new_w = int(round(src_h * target_ratio))
+        left = max(0, (src_w - new_w) // 2)
+        img = img.crop((left, 0, left + new_w, src_h))
+    elif src_ratio < target_ratio:
+        new_h = int(round(src_w / target_ratio))
+        top = max(0, (src_h - new_h) // 2)
+        img = img.crop((0, top, src_w, top + new_h))
+
+    return img.resize((target_w, target_h), Image.Resampling.LANCZOS)
+
+
+def _export_frames_to_h264_mp4(frames: list[Any], out_path: Path, fps: int = 16) -> Path:
+    ffmpeg_bin = _find_ffmpeg_bin()
+    np_frames: list[np.ndarray] = []
+    for f in frames:
+        if isinstance(f, Image.Image):
+            arr = np.array(f.convert("RGB"), dtype=np.uint8)
+        else:
+            arr = np.asarray(f)
+            if arr.dtype != np.uint8:
+                arr = np.clip(arr * 255.0 if arr.max() <= 1.0 else arr, 0, 255).astype(np.uint8)
+        np_frames.append(arr)
+
+    if not np_frames:
+        raise RuntimeError("생성된 비디오 프레임이 비어 있습니다.")
+
+    h, w = np_frames[0].shape[:2]
+
+    if ffmpeg_bin:
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "rawvideo",
+            "-vcodec",
+            "rawvideo",
+            "-s",
+            f"{w}x{h}",
+            "-pix_fmt",
+            "rgb24",
+            "-r",
+            str(fps),
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            str(out_path),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        assert proc.stdin is not None
+        try:
+            for arr in np_frames:
+                proc.stdin.write(arr.tobytes())
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+        stderr_out = proc.stderr.read().decode("utf-8", errors="ignore") if proc.stderr else ""
+        proc.wait()
+        if proc.returncode == 0 and out_path.exists() and out_path.stat().st_size > 1024:
+            return out_path
+        print(f"[KinoMesh GPU I2V] ffmpeg encode failed ({proc.returncode}): {stderr_out[:300]}")
+
+    # Fallback to OpenCV writer
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(out_path), fourcc, float(fps), (w, h))
+    try:
+        for arr in np_frames:
+            writer.write(cv2.cvtColor(arr, cv2.COLOR_RGB2BGR))
+    finally:
+        writer.release()
+
+    if not out_path.exists() or out_path.stat().st_size < 1024:
+        raise RuntimeError("MP4 영상 파일 인코딩에 실패했습니다.")
+    return out_path
+
+
+class LocalI2VImageItem(BaseModel):
+    mimeType: Optional[str] = "image/jpeg"
+    base64Data: str
+    fileName: Optional[str] = None
+
+
+class LocalI2VRequest(BaseModel):
+    images: list[LocalI2VImageItem]
+    prompt: str
+    aspectRatio: Optional[str] = "16:9"
+    durationSec: Optional[int] = 4
+    resolution: Optional[str] = "720p"
+    mode: Optional[str] = "sequence"
+    numInferenceSteps: Optional[int] = None
+    guidanceScale: Optional[float] = None
+    seed: Optional[int] = None
+
+
 @app.get("/health")
 def health():
     providers = pick_execution_providers()
+    gpu_info = get_gpu_info()
     return {
         "ok": True,
         "provider": _active_provider if _face_swapper is not None else providers[0],
         "availableProviders": providers,
         "modelLoaded": _face_swapper is not None,
+        "gpuName": gpu_info["gpuName"],
+        "cudaAvailable": gpu_info["cudaAvailable"],
+        "vramTotalMb": gpu_info["vramTotalMb"],
+        "torchVersion": gpu_info["torchVersion"],
+        "cudaVersion": gpu_info["cudaVersion"],
+        "i2vAvailable": gpu_info["i2vAvailable"],
+        "i2vModelLoaded": _i2v_pipe is not None,
+        "i2vModelId": I2V_MODEL_ID,
     }
+
+
+@app.post("/image-to-video/start")
+def start_image_to_video_job(req: LocalI2VRequest):
+    if not req.images or len(req.images) == 0:
+        raise HTTPException(status_code=400, detail="이미지를 1장 이상 전달해 주세요.")
+    prompt = (req.prompt or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="프롬프트를 입력해 주세요.")
+
+    _cleanup_old_jobs()
+    job_id = f"i2v_{uuid.uuid4().hex[:12]}"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="kinomesh_i2v_"))
+
+    gpu_info = get_gpu_info()
+    gpu_label = (
+        f"{gpu_info['gpuName']} ({gpu_info['vramTotalMb']}MB)"
+        if gpu_info.get("gpuName")
+        else "Local RTX GPU"
+    )
+
+    job_state: dict[str, Any] = {
+        "status": "in_progress",
+        "processedFrames": 0,
+        "totalFrames": 0,
+        "percent": 5,
+        "stageLabel": f"{gpu_label} 모델({I2V_MODEL_ID}) 준비 중...",
+        "provider": gpu_label,
+        "outputPath": None,
+        "tmpDir": str(tmp_dir),
+        "error": None,
+        "createdAt": time.time(),
+    }
+    with _jobs_lock:
+        _video_jobs[job_id] = job_state
+
+    def worker():
+        try:
+            with _jobs_lock:
+                j = _video_jobs.get(job_id)
+                if j:
+                    j["percent"] = 10
+                    j["stageLabel"] = (
+                        f"1단계: {gpu_label}에 {I2V_MODEL_ID} 모델 로드 중... "
+                        "(최초 1회 모델 다운로드 시 수 분 소요될 수 있습니다)"
+                    )
+
+            pipe = get_i2v_pipeline()
+
+            import torch
+
+            is_portrait = (req.aspectRatio or "16:9") == "9:16"
+            is_hd = (req.resolution or "720p") == "1080p"
+            is_wan = _i2v_pipe_kind == "wan"
+            dur = max(3, min(10, int(req.durationSec or 4)))
+
+            if is_wan:
+                # Wan 2.2 5B native 480p settings safe for 8GB VRAM
+                if is_portrait:
+                    width, height = (480, 832)
+                else:
+                    width, height = (832, 480)
+                fps = 16
+                num_frames = 49 if dur <= 4 else 65
+                num_steps = max(20, min(50, int(req.numInferenceSteps or 30)))
+                guidance = float(req.guidanceScale if req.guidanceScale is not None else 5.0)
+            else:
+                # LTX-Video native training resolutions (multiples of 32)
+                if is_portrait:
+                    width, height = (512, 768) if is_hd else (480, 704)
+                else:
+                    width, height = (768, 512) if is_hd else (704, 480)
+                fps = 24
+                if dur <= 4:
+                    num_frames = 73
+                elif dur <= 6:
+                    num_frames = 97
+                else:
+                    num_frames = 121
+                num_steps = max(20, min(60, int(req.numInferenceSteps or 40)))
+                guidance = float(req.guidanceScale if req.guidanceScale is not None else 3.0)
+
+            has_korean = any("\uac00" <= ch <= "\ud7a3" for ch in prompt)
+            if has_korean:
+                print(
+                    "[KinoMesh GPU I2V] WARNING: Prompt contains Korean characters; "
+                    "T5-XXL tokenizer is English-only and may ignore Korean words."
+                )
+            print(
+                f"[KinoMesh GPU I2V] Job {job_id}: {width}x{height}, {num_frames}f@{fps}fps, "
+                f"steps={num_steps}, cfg={guidance}, prompt={prompt[:220]!r}"
+            )
+
+            start_pil = _prepare_i2v_pil_image(req.images[0].base64Data, width, height)
+
+            t_start = time.time()
+            with _jobs_lock:
+                j = _video_jobs.get(job_id)
+                if j:
+                    j["percent"] = 18
+                    j["totalFrames"] = num_frames
+                    j["provider"] = _i2v_device_label
+                    j["stageLabel"] = (
+                        f"2단계: {_i2v_device_label}에서 실제 AI 영상 생성 시작 "
+                        f"({width}x{height} · {num_frames}프레임 · {num_steps}스텝)..."
+                    )
+
+            def on_step_end(_pipe, step_idx, _timestep, callback_kwargs):
+                done_steps = step_idx + 1
+                elapsed = time.time() - t_start
+                pct = min(92, max(20, 18 + int((done_steps / num_steps) * 74)))
+                with _jobs_lock:
+                    j = _video_jobs.get(job_id)
+                    if j:
+                        j["percent"] = pct
+                        j["processedFrames"] = int((done_steps / num_steps) * num_frames)
+                        j["stageLabel"] = (
+                            f"2단계: {_i2v_device_label} AI 영상 렌더링 중... "
+                            f"({done_steps}/{num_steps} 스텝 · {elapsed:.0f}초 경과)"
+                        )
+                return callback_kwargs
+
+            generator = None
+            if req.seed is not None:
+                generator = torch.Generator(device="cpu").manual_seed(int(req.seed))
+
+            negative_prompt = (
+                "worst quality, inconsistent motion, blurry, jittery, distorted, "
+                "morphing, deformed anatomy, extra limbs, flickering, static, watermark, text"
+            )
+
+            with _i2v_inference_lock:
+                if is_wan:
+                    output = pipe(
+                        image=start_pil,
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_frames=num_frames,
+                        num_inference_steps=num_steps,
+                        guidance_scale=guidance,
+                        generator=generator,
+                        callback_on_step_end=on_step_end,
+                    )
+                else:
+                    output = pipe(
+                        image=start_pil,
+                        prompt=prompt,
+                        negative_prompt=negative_prompt,
+                        width=width,
+                        height=height,
+                        num_frames=num_frames,
+                        frame_rate=fps,
+                        num_inference_steps=num_steps,
+                        guidance_scale=guidance,
+                        guidance_rescale=0.0,
+                        max_sequence_length=256,
+                        generator=generator,
+                        callback_on_step_end=on_step_end,
+                    )
+                frames = output.frames[0]
+
+            with _jobs_lock:
+                j = _video_jobs.get(job_id)
+                if j:
+                    j["percent"] = 95
+                    j["stageLabel"] = "3단계: 생성된 프레임을 H.264 MP4 영상으로 인코딩 중..."
+
+            out_mp4 = tmp_dir / "ltx_i2v_output.mp4"
+            _export_frames_to_h264_mp4(frames, out_mp4, fps=fps)
+
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            elapsed_total = time.time() - t_start
+            with _jobs_lock:
+                j = _video_jobs.get(job_id)
+                if j:
+                    j["status"] = "completed"
+                    j["processedFrames"] = len(frames)
+                    j["totalFrames"] = len(frames)
+                    j["percent"] = 100
+                    j["stageLabel"] = (
+                        f"로컬 RTX GPU AI 영상 생성 완료! ({len(frames)}프레임 · {elapsed_total:.1f}초)"
+                    )
+                    j["provider"] = _i2v_device_label
+                    j["outputPath"] = str(out_mp4)
+        except Exception as exc:
+            try:
+                import torch
+
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            with _jobs_lock:
+                j = _video_jobs.get(job_id)
+                if j:
+                    j["status"] = "failed"
+                    j["error"] = str(exc)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"jobId": job_id, "provider": gpu_label, "modelId": I2V_MODEL_ID}
+
+
+@app.get("/image-to-video/status/{job_id}")
+def get_image_to_video_status(job_id: str):
+    with _jobs_lock:
+        job = _video_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        return {
+            "status": job["status"],
+            "processedFrames": job["processedFrames"],
+            "totalFrames": job["totalFrames"],
+            "percent": job["percent"],
+            "stageLabel": job["stageLabel"],
+            "provider": job["provider"],
+            "error": job["error"],
+        }
+
+
+@app.get("/image-to-video/result/{job_id}")
+def get_image_to_video_result(job_id: str):
+    with _jobs_lock:
+        job = _video_jobs.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        if job["status"] != "completed" or not job.get("outputPath"):
+            raise HTTPException(status_code=409, detail="아직 영상 생성이 완료되지 않았습니다.")
+        out_path = Path(job["outputPath"])
+        if not out_path.exists():
+            raise HTTPException(status_code=410, detail="결과 영상 파일이 만료되었습니다.")
+        data = out_path.read_bytes()
+    return Response(content=data, media_type="video/mp4")
 
 
 @app.post("/preview")

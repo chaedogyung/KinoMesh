@@ -3,10 +3,10 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VenvDir = Join-Path $ScriptDir ".venv"
 $PythonExe = Join-Path $VenvDir "Scripts\python.exe"
 
-Write-Host "=== KinoMesh Local RTX 5060 GPU Face-Swap Server ===" -ForegroundColor Cyan
+Write-Host "=== KinoMesh Local RTX 5060 GPU AI Video & Face-Swap Server ===" -ForegroundColor Cyan
 
 if (-not (Test-Path $PythonExe)) {
-  Write-Host "[1/3] Creating Python virtual environment..." -ForegroundColor Yellow
+  Write-Host "[1/4] Creating Python virtual environment..." -ForegroundColor Yellow
   $SysPy = Get-Command py -ErrorAction SilentlyContinue
   if ($SysPy) {
     & py -3.11 -m venv $VenvDir
@@ -21,8 +21,15 @@ if (-not (Test-Path $PythonExe)) {
   }
 }
 
-Write-Host "[2/3] Installing GPU dependencies (InsightFace + DirectML/RTX)..." -ForegroundColor Yellow
-& $PythonExe -m pip install --upgrade pip
+Write-Host "[2/4] Checking PyTorch CUDA (RTX 5060 Blackwell cu128)..." -ForegroundColor Yellow
+$CudaCheck = & $PythonExe -c "import torch; print('OK' if torch.cuda.is_available() else 'NO_CUDA')" 2>$null
+if ($CudaCheck -ne "OK") {
+  Write-Host "Installing PyTorch with CUDA 12.8 support for RTX 5060..." -ForegroundColor Yellow
+  & $PythonExe -m pip install --upgrade pip
+  & $PythonExe -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu128
+}
+
+Write-Host "[3/4] Installing GPU dependencies (Diffusers LTX-Video + InsightFace + DirectML/RTX)..." -ForegroundColor Yellow
 & $PythonExe -m pip install -r (Join-Path $ScriptDir "requirements.txt")
 # Ensure CPU-only onnxruntime does not shadow onnxruntime-directml (RTX GPU)
 & $PythonExe -m pip uninstall -y onnxruntime 2>$null
@@ -38,5 +45,5 @@ if (Test-Path $RootEnv) {
   }
 }
 
-Write-Host "[3/3] Starting Local GPU Server on http://127.0.0.1:8765 ..." -ForegroundColor Green
+Write-Host "[4/4] Starting Local GPU Server on http://127.0.0.1:8765 ..." -ForegroundColor Green
 & $PythonExe (Join-Path $ScriptDir "local_faceswap_server.py")

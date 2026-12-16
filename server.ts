@@ -273,15 +273,17 @@ async function optimizeKoreanPromptForVideo(
         : `There are ${images.length} reference images. Combine the visual elements, subject, and environment coherently into one cinematic shot performing the requested motions.`;
 
     const instruction = [
-      "You are an expert AI video prompt director for image-to-video generation.",
+      "You are an expert AI video prompt director for image-to-video diffusion models (such as LTX-Video and Wan).",
       multiImageContext,
       `Target clip duration: ${durationSec} seconds.`,
       `User's prompt (Korean or English): "${koreanPrompt}"`,
-      "Task: Rewrite the user's prompt into ONE single, clear, vivid English video generation prompt (2-3 sentences).",
+      "Task: Rewrite the user's request into ONE single-paragraph, concrete, present-tense English visual description (3-4 sentences, 60-110 words).",
       "Rules:",
-      "- Faithfully preserve EVERY physical action, body movement, posture change, and motion sequence requested by the user in chronological order.",
-      "- Explicitly describe natural, fluid human/object motion, realistic physics, lighting continuity, and smooth camera movement.",
-      "- Output ONLY the final English prompt text. Do NOT include quotes, markdown, explanations, or bullet points.",
+      "- Start by briefly anchoring the exact subject (appearance, clothing, posture) and setting already visible in the starting image.",
+      "- Describe EVERY physical action, body movement, facial expression, and motion sequence requested by the user in clear chronological order using concrete present-tense verbs.",
+      "- Explicitly specify the camera behavior (e.g., 'The camera remains steady at eye level' or 'The camera slowly pans...').",
+      "- Keep lighting, anatomy, and environment consistent with the starting image.",
+      "- Output ONLY pure English prose. No Korean characters, no quotes, no markdown, no bullet points, no meta-commentary.",
     ].join("\n");
 
     const res = await ai.models.generateContent({
@@ -292,7 +294,11 @@ async function optimizeKoreanPromptForVideo(
     });
 
     const optimized = (res.text ?? "").trim().replace(/^["']|["']$/g, "");
-    return optimized.length >= 12 ? optimized : koreanPrompt;
+    if (optimized.length >= 12) {
+      console.log("[optimizeKoreanPromptForVideo] optimized:", optimized.slice(0, 220));
+      return optimized;
+    }
+    return koreanPrompt;
   } catch (err) {
     console.warn(
       "[optimizeKoreanPromptForVideo] fallback to raw prompt:",
@@ -849,14 +855,345 @@ async function createServer() {
     }
   });
 
-  app.get("/api/health", (req, res) => {
+  const getLocalGpuBaseUrl = () =>
+    (process.env.LOCAL_GPU_FACESWAP_URL || "http://127.0.0.1:8765").replace(
+      /\/$/,
+      ""
+    );
+
+  const probeLocalGpuHealth = async (timeoutMs = 5000) => {
+    const base = getLocalGpuBaseUrl();
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      const r = await fetch(`${base}/health`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!r.ok) {
+        return {
+          reachable: false,
+          baseUrl: base,
+          gpuName: null as string | null,
+          cudaAvailable: false,
+          vramTotalMb: null as number | null,
+          i2vAvailable: false,
+          i2vModelLoaded: false,
+          i2vModelId: null as string | null,
+        };
+      }
+      const d = (await r.json().catch(() => ({}))) as {
+        gpuName?: string | null;
+        cudaAvailable?: boolean;
+        vramTotalMb?: number | null;
+        i2vAvailable?: boolean;
+        i2vModelLoaded?: boolean;
+        i2vModelId?: string | null;
+      };
+      return {
+        reachable: true,
+        baseUrl: base,
+        gpuName: d.gpuName ?? null,
+        cudaAvailable: Boolean(d.cudaAvailable),
+        vramTotalMb: typeof d.vramTotalMb === "number" ? d.vramTotalMb : null,
+        i2vAvailable: Boolean(d.i2vAvailable),
+        i2vModelLoaded: Boolean(d.i2vModelLoaded),
+        i2vModelId: d.i2vModelId ?? null,
+      };
+    } catch {
+      clearTimeout(timer);
+      return {
+        reachable: false,
+        baseUrl: base,
+        gpuName: null as string | null,
+        cudaAvailable: false,
+        vramTotalMb: null as number | null,
+        i2vAvailable: false,
+        i2vModelLoaded: false,
+        i2vModelId: null as string | null,
+      };
+    }
+  };
+
+  app.get("/api/health", async (req, res) => {
     const rawHfToken = getRawHfToken();
+    const isLocal = !isRemoteCloudServer(req);
+    const localGpu = isLocal
+      ? await probeLocalGpuHealth()
+      : {
+          reachable: false,
+          baseUrl: getLocalGpuBaseUrl(),
+          gpuName: null,
+          cudaAvailable: false,
+          vramTotalMb: null,
+          i2vAvailable: false,
+          i2vModelLoaded: false,
+          i2vModelId: null,
+        };
     res.json({
       ok: true,
       hasGeminiKey: Boolean(process.env.GEMINI_API_KEY?.trim()),
       hasHfToken: Boolean(rawHfToken),
       hfTokenValidPrefix: Boolean(rawHfToken && rawHfToken.startsWith("hf_")),
-      isLocalRuntime: !isRemoteCloudServer(req),
+      isLocalRuntime: isLocal,
+      localGpu,
+    });
+  });
+
+  // 0.0. Local PC NVIDIA RTX GPU Image-to-Video (via local-gpu/local_faceswap_server.py on 127.0.0.1:8765)
+  app.post("/api/video/local-gpu/start", async (req, res) => {
+    try {
+      cleanupOldFreeJobs();
+
+      if (isRemoteCloudServer(req)) {
+        return res.status(400).json({
+          error:
+            "내 PC 그래픽카드(로컬 GPU) 엔진은 로컬 PC 실행 환경(localhost:3000)에서만 사용할 수 있습니다.",
+          diagnostics: {
+            executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+            providerTarget: getLocalGpuBaseUrl(),
+            authMode: "로컬 실행 환경 필요",
+            rawDetail: "Remote cloud runtime cannot access 127.0.0.1:8765.",
+          },
+        });
+      }
+
+      const {
+        images,
+        prompt,
+        mode = "sequence",
+        aspectRatio = "16:9",
+        durationSec = 4,
+        resolution = "720p",
+      }: {
+        images?: UploadedImagePayload[];
+        prompt?: string;
+        mode?: "sequence" | "reference";
+        aspectRatio?: "16:9" | "9:16";
+        durationSec?: number;
+        resolution?: "720p" | "1080p";
+      } = req.body ?? {};
+
+      if (!Array.isArray(images) || images.length === 0 || images.length > 6) {
+        return res.status(400).json({
+          error: "이미지는 1장 이상 최대 6장까지 업로드해 주세요.",
+        });
+      }
+
+      const trimmedPrompt = typeof prompt === "string" ? prompt.trim() : "";
+      if (!trimmedPrompt) {
+        return res.status(400).json({ error: "프롬프트를 입력해 주세요." });
+      }
+
+      const localGpuBase = getLocalGpuBaseUrl();
+      const gpuHealth = await probeLocalGpuHealth(15000);
+      if (!gpuHealth.reachable) {
+        return res.status(503).json({
+          error:
+            "로컬 RTX GPU 서버(127.0.0.1:8765)가 실행되고 있지 않습니다. PowerShell에서 'local-gpu\\start_rtx_server.ps1'을 실행한 뒤 다시 시도해 주세요.",
+          diagnostics: {
+            executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+            providerTarget: `${localGpuBase}/image-to-video/start`,
+            authMode: "로컬 GPU 서버 미실행",
+            rawDetail: `Cannot reach ${localGpuBase}/health. Start local-gpu\\start_rtx_server.ps1 first.`,
+          },
+        });
+      }
+
+      if (!gpuHealth.i2vAvailable) {
+        return res.status(503).json({
+          error:
+            "로컬 GPU 서버는 연결되었지만 CUDA PyTorch 또는 diffusers 영상 생성 패키지가 아직 준비되지 않았습니다. 'local-gpu\\start_rtx_server.ps1'을 다시 실행해 패키지를 설치해 주세요.",
+          diagnostics: {
+            executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+            providerTarget: `${localGpuBase}/image-to-video/start`,
+            authMode: gpuHealth.cudaAvailable
+              ? "diffusers 패키지 미설치"
+              : "PyTorch CUDA 미감지",
+            rawDetail: JSON.stringify(gpuHealth),
+          },
+        });
+      }
+
+      const safeAspect = aspectRatio === "9:16" ? "9:16" : "16:9";
+      const safeDuration = Math.max(
+        3,
+        Math.min(10, Math.round(Number(durationSec) || 4))
+      );
+      const safeResolution = resolution === "1080p" ? "1080p" : "720p";
+
+      // Optimize Korean prompt into English if GEMINI_API_KEY is available
+      const ai = getGeminiClient();
+      const optimizedPrompt = await optimizeKoreanPromptForVideo(
+        ai,
+        images,
+        trimmedPrompt,
+        mode,
+        safeDuration
+      );
+
+      const jobId = `localgpu-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const gpuDisplay = gpuHealth.gpuName
+        ? `${gpuHealth.gpuName}${gpuHealth.vramTotalMb ? ` (${gpuHealth.vramTotalMb}MB)` : ""}`
+        : "Local RTX GPU";
+
+      const job: FreeVideoJobState = {
+        status: "in_progress",
+        progressPercent: 5,
+        stageLabel: `1단계: ${gpuDisplay} 서버로 이미지와 프롬프트를 전송 중...`,
+        optimizedPrompt,
+        usedSpaceId: gpuDisplay,
+        createdAt: Date.now(),
+      };
+      freeVideoJobs.set(jobId, job);
+
+      void (async () => {
+        try {
+          const startRes = await fetch(`${localGpuBase}/image-to-video/start`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              images,
+              prompt: optimizedPrompt,
+              aspectRatio: safeAspect,
+              durationSec: safeDuration,
+              resolution: safeResolution,
+              mode,
+            }),
+          });
+
+          if (!startRes.ok) {
+            const errBody = await startRes.text().catch(() => "");
+            throw new Error(
+              `로컬 GPU 서버 작업 시작 실패 (HTTP ${startRes.status})${
+                errBody ? `: ${errBody.slice(0, 260)}` : ""
+              }`
+            );
+          }
+
+          const startData = (await startRes.json()) as {
+            jobId?: string;
+            provider?: string;
+            modelId?: string;
+          };
+          if (!startData.jobId) {
+            throw new Error("로컬 GPU 서버에서 작업 ID를 반환하지 않았습니다.");
+          }
+
+          const gpuJobId = startData.jobId;
+          let activeGpuLabel = startData.provider || gpuDisplay;
+          const maxPolls = 1200; // up to 30 min (first-time model download + inference)
+
+          for (let p = 0; p < maxPolls; p++) {
+            await new Promise((r) => setTimeout(r, 1500));
+            const stRes = await fetch(
+              `${localGpuBase}/image-to-video/status/${encodeURIComponent(gpuJobId)}`
+            );
+            if (!stRes.ok) {
+              throw new Error(`로컬 GPU 상태 조회 실패 (HTTP ${stRes.status})`);
+            }
+            const stData = (await stRes.json()) as {
+              status?: string;
+              percent?: number;
+              stageLabel?: string;
+              provider?: string;
+              error?: string;
+            };
+
+            if (stData.provider) activeGpuLabel = stData.provider;
+            if (stData.stageLabel) job.stageLabel = stData.stageLabel;
+            if (typeof stData.percent === "number") {
+              job.progressPercent = stData.percent;
+            }
+
+            if (stData.status === "completed") {
+              const binRes = await fetch(
+                `${localGpuBase}/image-to-video/result/${encodeURIComponent(gpuJobId)}`
+              );
+              if (!binRes.ok) {
+                throw new Error(
+                  `로컬 GPU 결과 영상 다운로드 실패 (HTTP ${binRes.status})`
+                );
+              }
+              const outBuf = Buffer.from(await binRes.arrayBuffer());
+              const outMime = "video/mp4";
+              cacheVideoBuffer(jobId, outBuf, outMime);
+              job.status = "completed";
+              job.progressPercent = 100;
+              job.stageLabel = `${activeGpuLabel} AI 영상 생성 완료!`;
+              job.videoUrl = `/api/video/gemini/media/${encodeURIComponent(jobId)}`;
+              job.mimeType = outMime;
+              job.usedSpaceId = activeGpuLabel;
+              return;
+            }
+
+            if (stData.status === "failed") {
+              job.status = "failed";
+              job.error =
+                stData.error || "로컬 GPU 영상 생성 중 오류가 발생했습니다.";
+              job.diagnostics = {
+                executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+                providerTarget: `${localGpuBase}/image-to-video/start (${startData.modelId || "LTX-Video"})`,
+                authMode: activeGpuLabel,
+                rawDetail: stData.error || "Unknown local GPU error",
+              };
+              return;
+            }
+          }
+
+          job.status = "failed";
+          job.error =
+            "로컬 GPU 영상 생성 대기 시간(30분)을 초과했습니다. 더 짧은 길이(4초)나 720p 해상도로 시도해 주세요.";
+        } catch (err) {
+          const rawDetail = extractErrorText(err);
+          job.status = "failed";
+          job.error = `로컬 RTX GPU 영상 생성 오류: ${rawDetail.slice(0, 260)}`;
+          job.diagnostics = {
+            executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+            providerTarget: `${localGpuBase}/image-to-video/start`,
+            authMode: gpuDisplay,
+            rawDetail,
+          };
+        }
+      })();
+
+      return res.json({
+        jobId,
+        status: "in_progress",
+        optimizedPrompt,
+        gpuName: gpuDisplay,
+        modelId: gpuHealth.i2vModelId || "Lightricks/LTX-Video",
+      });
+    } catch (err) {
+      const rawDetail = extractErrorText(err);
+      return res.status(500).json({
+        error: rawDetail || "로컬 GPU 영상 생성 요청을 시작하지 못했습니다.",
+        diagnostics: {
+          executedEngine: "내 PC 그래픽카드 (로컬 RTX GPU)",
+          providerTarget: getLocalGpuBaseUrl(),
+          authMode: "로컬 RTX GPU",
+          rawDetail,
+        },
+      });
+    }
+  });
+
+  app.get("/api/video/local-gpu/status/:jobId", (req, res) => {
+    const jobId = req.params.jobId?.trim();
+    const job = jobId ? freeVideoJobs.get(jobId) : undefined;
+    if (!job) {
+      return res.status(404).json({
+        error: "진행 중인 로컬 GPU 영상 생성 작업을 찾을 수 없습니다.",
+      });
+    }
+    return res.json({
+      status: job.status,
+      stageLabel: job.stageLabel,
+      progressPercent: job.progressPercent,
+      optimizedPrompt: job.optimizedPrompt,
+      videoUrl: job.videoUrl,
+      mimeType: job.mimeType,
+      usedSpaceId: job.usedSpaceId,
+      error: job.error,
+      diagnostics: job.diagnostics,
     });
   });
 

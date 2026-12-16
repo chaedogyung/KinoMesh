@@ -2,6 +2,21 @@ import type { AiPlugin, PluginRunLog, TestWorkloadPreset } from "../types/plugin
 
 export const DEFAULT_AI_PLUGINS: AiPlugin[] = [
   {
+    id: "local-rtx-gpu",
+    name: "내 PC 그래픽카드 (로컬 RTX GPU)",
+    provider: "Local NVIDIA RTX GPU",
+    description:
+      "내 PC에 장착된 NVIDIA RTX 그래픽카드(CUDA + LTX-Video)로 외부 API 비용·할당량 제한 없이 이미지를 실제 AI 영상(MP4)으로 직접 변환합니다.",
+    tier: "free",
+    enabled: true,
+    quotaLimit: 99999,
+    usedTokens: 0,
+    warningThresholdPct: 90,
+    costPerRun: 10,
+    endpointUrl: "",
+    priority: 1,
+  },
+  {
     id: "gemini-omni",
     name: "Gemini Omni 1.2 Flash",
     provider: "Google Gemini",
@@ -14,7 +29,7 @@ export const DEFAULT_AI_PLUGINS: AiPlugin[] = [
     warningThresholdPct: 80,
     costPerRun: 280,
     endpointUrl: "",
-    priority: 1,
+    priority: 2,
   },
   {
     id: "wan21-hf-free",
@@ -29,7 +44,7 @@ export const DEFAULT_AI_PLUGINS: AiPlugin[] = [
     warningThresholdPct: 80,
     costPerRun: 60,
     endpointUrl: "",
-    priority: 2,
+    priority: 3,
   },
   {
     id: "ltx-hf-free",
@@ -44,7 +59,7 @@ export const DEFAULT_AI_PLUGINS: AiPlugin[] = [
     warningThresholdPct: 80,
     costPerRun: 50,
     endpointUrl: "",
-    priority: 3,
+    priority: 4,
   },
   {
     id: "mediapipe-ai-matte",
@@ -59,11 +74,12 @@ export const DEFAULT_AI_PLUGINS: AiPlugin[] = [
     warningThresholdPct: 85,
     costPerRun: 30,
     endpointUrl: "",
-    priority: 4,
+    priority: 5,
   },
 ];
 
 export const BUILTIN_FREE_API_PLUGIN_IDS = [
+  "local-rtx-gpu",
   "gemini-omni",
   "wan21-hf-free",
   "ltx-hf-free",

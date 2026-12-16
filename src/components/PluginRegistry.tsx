@@ -426,6 +426,7 @@ export function PluginRegistry({
                       <span className="text-zinc-600">·</span>
                       <span
                         className={`text-xs font-medium ${
+                          conn.kind === "local-gpu" ||
                           conn.kind === "free-hf" ||
                           conn.kind === "free-local-ai" ||
                           conn.kind === "external-api"
