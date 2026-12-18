@@ -2715,7 +2715,12 @@ async function createServer() {
   if (!isProd) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        watch: {
+          ignored: ["**/local-gpu/**", "**/.venv/**", "**/dist/**"],
+        },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
